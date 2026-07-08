@@ -21,7 +21,11 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "three": "^0.163.0",
-    "zustand": "^4.5.5"
+    "zustand": "^4.5.5",
+    "tsx": "^4.23.0",
+    "typescript": "^5.2.2",
+    "vite": "^5.3.1",
+    "@vitejs/plugin-react": "^4.3.1"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",
@@ -29,10 +33,6 @@
     "@types/papaparse": "^5.4.1",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
-    "@types/three": "^0.163.0",
-    "@vitejs/plugin-react": "^4.3.1",
-    "tsx": "^4.23.0",
-    "typescript": "^5.2.2",
-    "vite": "^5.3.1"
+    "@types/three": "^0.163.0"
   }
 }
