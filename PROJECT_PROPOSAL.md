@@ -163,7 +163,7 @@ score = bvDiff * 0.35 + magDiff * 0.25 + absMagDiff * 0.2 + distDiff * 0.2
 
 **代码仓库**：https://github.com/Aiki97/starfield-postoffice
 
-**演示地址**：待部署（推荐使用 Railway 5 分钟完成部署）
+**演示地址**：https://starfield-postoffice-production.up.railway.app
 
 ---
 
