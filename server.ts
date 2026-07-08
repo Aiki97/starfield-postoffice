@@ -12,9 +12,11 @@ import initSqlJs, { type Database, type Statement } from 'sql.js';
 import { readFileSync, existsSync, writeFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { createServer } from 'http';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DB_PATH = path.join(__dirname, 'star_post.db');
+const DIST_PATH = path.join(__dirname, 'dist');
 
 // ============================================================
 // 初始化
@@ -555,6 +557,29 @@ app.get('/api/health', (_req, res) => {
   const result = queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM star_index');
   res.json({ ok: true, stars: result?.cnt ?? 0 });
 });
+
+// ============================================================
+// 静态文件服务（前端）
+// ============================================================
+
+// 服务 dist 目录下的静态文件
+if (existsSync(DIST_PATH)) {
+  app.use(express.static(DIST_PATH));
+
+  // 所有非 API 请求返回 index.html（SPA 路由）
+  app.get('*', (_req, res) => {
+    const indexPath = path.join(DIST_PATH, 'index.html');
+    if (existsSync(indexPath)) {
+      res.sendFile(indexPath);
+    } else {
+      res.status(404).send('前端构建文件未找到，请先运行 npm run build');
+    }
+  });
+
+  console.log('📦 前端静态文件已启用');
+} else {
+  console.warn('⚠️ dist 目录不存在，仅 API 可用');
+}
 
 // ============================================================
 // 启动
