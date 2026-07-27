@@ -258,39 +258,94 @@ interface EmotionResult {
 const analyzeEmotionLocal = (text: string): EmotionResult => {
   const t = text.toLowerCase();
 
+  const typeWords: Record<string, string[]> = {
+    longing: [
+      '想', '念', '怀念', '思念', '记得', '曾经', '那年', '回不去', '眷恋',
+      '回忆', '想念', '忘不了', '舍不得', '从前', '那时候', '好久不见', '惦记',
+      '牵挂', '难忘', '过往', '旧时光', '往事', '留恋', '依依不舍',
+    ],
+    regret: [
+      '遗憾', '后悔', '如果', '当初', '错过', '对不起', '可惜', '没来得及',
+      '悔恨', '懊悔', '不该', '本可以', '要是', '怨自己', '亏欠', '抱歉',
+      '内疚', '自责', '无法挽回', '追悔莫及', '歉意', '愧疚',
+    ],
+    relief: [
+      '放下', '释然', '轻松', '终于', '过去了', '不再', '接受', '自由',
+      '解脱', '释怀', '放手', '算了', '随它去', '看开', '想通', '无所谓',
+      '不再纠结', '豁达', '洒脱', '随缘', '放开', '不管了',
+    ],
+    anxiety: [
+      '焦虑', '担心', '害怕', '压力', '睡不着', '紧张', '迷茫', '未来',
+      '不安', '烦躁', '心慌', '恐惧', '恐慌', '担忧', '不知所措', '崩溃',
+      '受不了', '撑不住', '怎么办', '好累', '喘不过气', '无从下手', '彷徨',
+    ],
+    loneliness: [
+      '孤独', '一个人', '没人', '空虚', '疏离', '寂寞', '安静', '角落',
+      '独自', '孤单', '落寞', '冷清', '无人', '形单影只', '孑然一身',
+      '被遗忘', '不被理解', '格格不入', '独处', '与世隔绝', '冷落',
+    ],
+    hope: [
+      '希望', '期待', '加油', '会好的', '梦想', '明天', '光', '相信',
+      '乐观', '向往', '憧憬', '信心', '美好', '未来可期', '一定可以',
+      '曙光', '新开始', '充满', '盼望', '越来越好', '努力', '坚持',
+    ],
+  };
+
   const typeScores: Record<string, number> = {
     longing: 0, regret: 0, relief: 0, anxiety: 0, loneliness: 0, hope: 0,
-  };
-  const typeWords: Record<string, string[]> = {
-    longing: ['想', '念', '怀念', '思念', '记得', '曾经', '那年', '回不去', '眷恋'],
-    regret: ['遗憾', '后悔', '如果', '当初', '错过', '对不起', '可惜', '没来得及'],
-    relief: ['放下', '释然', '轻松', '终于', '过去了', '不再', '接受', '自由'],
-    anxiety: ['焦虑', '担心', '害怕', '压力', '睡不着', '紧张', '迷茫', '未来'],
-    loneliness: ['孤独', '一个人', '没人', '空虚', '疏离', '寂寞', '安静', '角落'],
-    hope: ['希望', '期待', '加油', '会好的', '梦想', '明天', '光', '相信'],
   };
   Object.keys(typeWords).forEach((k) => {
     typeScores[k] = typeWords[k].filter((w) => t.includes(w)).length;
   });
-  const type = Object.keys(typeScores).reduce((a, b) => typeScores[a] > typeScores[b] ? a : b);
 
-  const warmWords = ['爱', '喜欢', '温暖', '开心', '幸福', '感动', '感谢', '美好', '希望', '阳光'];
-  const coldWords = ['孤独', '难过', '悲伤', '痛苦', '绝望', '寒冷', '黑暗', '失落', '无助', '抑郁'];
+  const maxScore = Math.max(...Object.values(typeScores));
+  let type: string;
+  if (maxScore > 0) {
+    type = Object.keys(typeScores).find((k) => typeScores[k] === maxScore)!;
+  } else {
+    const types = ['longing', 'regret', 'relief', 'anxiety', 'loneliness', 'hope'];
+    let hash = 0;
+    for (let i = 0; i < text.length; i++) {
+      hash = ((hash << 5) - hash) + text.charCodeAt(i);
+      hash |= 0;
+    }
+    type = types[Math.abs(hash) % types.length];
+  }
+
+  const warmWords = [
+    '爱', '喜欢', '温暖', '开心', '幸福', '感动', '感谢', '美好', '希望', '阳光',
+    '快乐', '感恩', '满足', '喜悦', '甜蜜', '热情', '灿烂', '温馨', '治愈',
+    '笑', '暖', '晴', '花', '春', '晨', '光',
+  ];
+  const coldWords = [
+    '孤独', '难过', '悲伤', '痛苦', '绝望', '寒冷', '黑暗', '失落', '无助', '抑郁',
+    '心碎', '泪', '雨', '冬', '夜', '阴', '暗', '冷', '冰', '灰',
+    '沉重', '窒息', '麻木', '崩溃', '哭', '疼', '伤', '死',
+  ];
   const warmCount = warmWords.filter((w) => t.includes(w)).length;
   const coldCount = coldWords.filter((w) => t.includes(w)).length;
   let temperature = 'neutral';
   if (warmCount > coldCount) temperature = 'warm';
   else if (coldCount > warmCount) temperature = 'cold';
 
-  const weight = Math.max(1, Math.min(10, Math.round(3 + coldCount * 0.8 + (text.length > 50 ? 1 : 0))));
+  const weight = Math.max(1, Math.min(10, Math.round(3 + coldCount * 0.7 + warmCount * 0.3 + (text.length > 30 ? 1 : 0) + (text.length > 80 ? 1 : 0))));
 
   let timeFeel = 'present';
-  const pastWords = ['曾经', '以前', '过去', '小时候', '那年', '回忆', '怀念', '记得'];
-  const futureWords = ['未来', '希望', '期待', '明天', '以后', '想要', '梦想', '即将'];
-  if (pastWords.some((w) => t.includes(w))) timeFeel = 'past';
-  else if (futureWords.some((w) => t.includes(w))) timeFeel = 'future';
+  const pastWords = [
+    '曾经', '以前', '过去', '小时候', '那年', '回忆', '怀念', '记得',
+    '从前', '当时', '往日', '旧', '往事', '往昔',
+  ];
+  const futureWords = [
+    '未来', '希望', '期待', '明天', '以后', '想要', '梦想', '即将',
+    '将来', '会', '总会', '有一天', '总有一天', '不远', '前方',
+  ];
+  const pastCount = pastWords.filter((w) => t.includes(w)).length;
+  const futureCount = futureWords.filter((w) => t.includes(w)).length;
+  if (pastCount > futureCount) timeFeel = 'past';
+  else if (futureCount > pastCount) timeFeel = 'future';
 
-  const intensity = Math.max(1, Math.min(10, Math.round(5 + coldCount * 0.6 + warmCount * 0.4)));
+  const totalEmotionWords = maxScore + warmCount + coldCount;
+  const intensity = Math.max(1, Math.min(10, Math.round(4 + totalEmotionWords * 0.8)));
 
   return { type, temperature, weight, timeFeel, intensity };
 };
@@ -400,6 +455,78 @@ const PRESET_PUBLIC_STARS = [
 // ============================================================
 // API 路由
 // ============================================================
+
+// 0. POST /api/analyze - 情绪分析（零成本本地引擎）
+app.post('/api/analyze', (req, res) => {
+  try {
+    const { text } = req.body;
+    if (!text || typeof text !== 'string' || text.length > 500) {
+      return res.status(400).json({ error: '文字长度需在 1-500 字之间' });
+    }
+
+    const t = text.toLowerCase();
+
+    // 情绪类型关键词
+    const typeWords: Record<string, string[]> = {
+      longing: ['想', '念', '怀念', '思念', '记得', '曾经', '那年', '回不去', '眷恋', '回忆', '想念', '忘不了', '舍不得', '从前', '那时候', '好久不见', '惦记', '牵挂', '难忘', '过往', '旧时光', '往事', '留恋', '依依不舍'],
+      regret: ['遗憾', '后悔', '如果', '当初', '错过', '对不起', '可惜', '没来得及', '悔恨', '懊悔', '不该', '本可以', '要是', '怨自己', '亏欠', '抱歉', '内疚', '自责', '无法挽回', '追悔莫及', '歉意', '愧疚'],
+      relief: ['放下', '释然', '轻松', '终于', '过去了', '不再', '接受', '自由', '解脱', '释怀', '放手', '算了', '随它去', '看开', '想通', '无所谓', '不再纠结', '豁达', '洒脱', '随缘', '放开', '不管了'],
+      anxiety: ['焦虑', '担心', '害怕', '压力', '睡不着', '紧张', '迷茫', '未来', '不安', '烦躁', '心慌', '恐惧', '恐慌', '担忧', '不知所措', '崩溃', '受不了', '撑不住', '怎么办', '好累', '喘不过气', '无从下手', '彷徨'],
+      loneliness: ['孤独', '一个人', '没人', '空虚', '疏离', '寂寞', '安静', '角落', '独自', '孤单', '落寞', '冷清', '无人', '形单影只', '孑然一身', '被遗忘', '不被理解', '格格不入', '独处', '与世隔绝', '冷落'],
+      hope: ['希望', '期待', '加油', '会好的', '梦想', '明天', '光', '相信', '乐观', '向往', '憧憬', '信心', '美好', '未来可期', '一定可以', '曙光', '新开始', '充满', '盼望', '越来越好', '努力', '坚持'],
+    };
+
+    const typeScores: Record<string, number> = {
+      longing: 0, regret: 0, relief: 0, anxiety: 0, loneliness: 0, hope: 0,
+    };
+    for (const [k, words] of Object.entries(typeWords)) {
+      typeScores[k] = words.filter((w) => t.includes(w)).length;
+    }
+
+    const maxScore = Math.max(...Object.values(typeScores));
+    let type: string;
+    if (maxScore > 0) {
+      type = Object.keys(typeScores).find((k) => typeScores[k] === maxScore)!;
+    } else {
+      const types = ['longing', 'regret', 'relief', 'anxiety', 'loneliness', 'hope'];
+      let hash = 0;
+      for (let i = 0; i < text.length; i++) {
+        hash = ((hash << 5) - hash) + text.charCodeAt(i);
+        hash |= 0;
+      }
+      type = types[Math.abs(hash) % types.length];
+    }
+
+    // 温度
+    const warmWords = ['爱', '喜欢', '温暖', '开心', '幸福', '感动', '感谢', '美好', '希望', '阳光', '快乐', '感恩', '满足', '喜悦', '甜蜜', '热情', '灿烂', '温馨', '治愈', '笑', '暖', '晴', '花', '春', '晨', '光'];
+    const coldWords = ['孤独', '难过', '悲伤', '痛苦', '绝望', '寒冷', '黑暗', '失落', '无助', '抑郁', '心碎', '泪', '雨', '冬', '夜', '阴', '暗', '冷', '冰', '灰', '沉重', '窒息', '麻木', '崩溃', '哭', '疼', '伤', '死'];
+    const warmCount = warmWords.filter((w) => t.includes(w)).length;
+    const coldCount = coldWords.filter((w) => t.includes(w)).length;
+    let temperature: string = 'neutral';
+    if (warmCount > coldCount) temperature = 'warm';
+    else if (coldCount > warmCount) temperature = 'cold';
+
+    // 重量
+    const weight = Math.max(1, Math.min(10, Math.round(3 + coldCount * 0.7 + warmCount * 0.3 + (text.length > 30 ? 1 : 0) + (text.length > 80 ? 1 : 0))));
+
+    // 时间感
+    const pastWords = ['曾经', '以前', '过去', '小时候', '那年', '回忆', '怀念', '记得', '从前', '当时', '往日', '旧', '往事', '往昔'];
+    const futureWords = ['未来', '希望', '期待', '明天', '以后', '想要', '梦想', '即将', '将来', '会', '总会', '有一天', '总有一天', '不远', '前方'];
+    const pastCount = pastWords.filter((w) => t.includes(w)).length;
+    const futureCount = futureWords.filter((w) => t.includes(w)).length;
+    let timeFeel: string = 'present';
+    if (pastCount > futureCount) timeFeel = 'past';
+    else if (futureCount > pastCount) timeFeel = 'future';
+
+    // 强度
+    const totalEmotionWords = maxScore + warmCount + coldCount;
+    const intensity = Math.max(1, Math.min(10, Math.round(4 + totalEmotionWords * 0.8)));
+
+    res.json({ type, temperature, weight, timeFeel, intensity });
+  } catch (e) {
+    res.status(500).json({ error: '情绪分析失败' });
+  }
+});
 
 // 1. GET /api/public-stars
 app.get('/api/public-stars', (_req, res) => {

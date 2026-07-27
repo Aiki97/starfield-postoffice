@@ -12,69 +12,67 @@
 import type { EmotionVector } from '../store/starStore';
 import type { StarData } from './parseHYG';
 
-/** AI API 配置 */
-const API_CONFIG = {
-  endpoint: '/api/analyze', // 通过后端代理调用，前端不直接暴露 Key
-  apiKey: '', // 仅本地调试备用
-  model: 'deepseek-chat',
-};
+/**
+ * Cloudflare Workers AI 配置（零成本，每日 1 万次免费推理）
+ * 部署 Worker 后替换为实际 URL
+ */
+const CF_WORKER_URL = 'https://starfield-emotion-analyzer.workers.dev';
 
-/** 情绪分析的 Prompt */
-const EMOTION_PROMPT = `你是一个细腻的情绪分析专家。请分析这段文字中蕴含的情绪，输出严格 JSON（不要包含任何其他文字）：
-
-{
-  "type": "longing" | "regret" | "relief" | "anxiety" | "loneliness" | "hope",
-  "temperature": "warm" | "neutral" | "cold",
-  "weight": 1-10,
-  "timeFeel": "past" | "present" | "future",
-  "intensity": 1-10
-}
-
-参数说明：
-- type: 情绪主类型——longing(思念/眷恋)、regret(遗憾/悔恨)、relief(释然/放下)、anxiety(焦虑/不安)、loneliness(孤独/疏离)、hope(希望/期待)
-- temperature: 情绪温度——warm温暖/积极，cold冷漠/悲伤/孤独，neutral中性
-- weight: 情绪沉重程度，1=轻盈，10=极度沉重
-- timeFeel: 时间指向——past怀念过去，present当下感受，future对未来的期待/担忧
-- intensity: 情绪强烈程度，1=微弱，10=极其强烈
-
-文字内容：`;
-
-/** 设置后端代理地址（或本地调试 Key） */
-export const setApiEndpoint = (endpoint: string) => {
-  API_CONFIG.endpoint = endpoint;
-};
-
-/** 设置 API Key（仅本地调试用，生产请走代理） */
-export const setApiKey = (key: string) => {
-  API_CONFIG.apiKey = key;
-};
+/** 备用：本地 Express 后端代理（开发环境） */
+const LOCAL_PROXY = '/api/analyze';
 
 /**
  * 调用 AI 分析情绪
+ *
+ * 优先级：
+ * 1. Cloudflare Workers AI（免费 Llama 3 推理）→ 零成本
+ * 2. 本地 Express 后端代理（开发环境）→ 原有链路
+ * 3. 本地关键词规则引擎（兜底）→ 断网可用
  */
 export const analyzeEmotion = async (text: string): Promise<EmotionVector> => {
-  if (!API_CONFIG.apiKey && API_CONFIG.endpoint === '/api/analyze') {
-    console.warn('[情绪分析] 未配置后端代理，使用本地规则引擎');
-    return localAnalyze(text);
-  }
-
+  // 尝试 Cloudflare Workers AI（生产环境首选）
   try {
-    const response = await fetch(API_CONFIG.endpoint, {
+    const cfResponse = await fetch(CF_WORKER_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text }),
+      signal: AbortSignal.timeout(8000),
     });
 
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-    const data = await response.json();
-    if (data.error) throw new Error(data.error);
-
-    return normalizeEmotion(data);
-  } catch (error) {
-    console.error('[情绪分析] 后端调用失败，降级到本地规则引擎:', error);
-    return localAnalyze(text);
+    if (cfResponse.ok) {
+      const data = await cfResponse.json();
+      if (!data.error) {
+        console.log('[情绪分析] Cloudflare Workers AI ✓');
+        return normalizeEmotion(data);
+      }
+    }
+  } catch {
+    // Workers 不可用，尝试本地后端
   }
+
+  // 尝试本地 Express 后端（开发环境）
+  try {
+    const localResponse = await fetch(LOCAL_PROXY, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (localResponse.ok) {
+      const data = await localResponse.json();
+      if (!data.error) {
+        console.log('[情绪分析] 本地后端 ✓');
+        return normalizeEmotion(data);
+      }
+    }
+  } catch {
+    // 本地后端不可用，降级
+  }
+
+  // 兜底：本地关键词规则引擎（完全离线可用）
+  console.log('[情绪分析] 降级到本地规则引擎');
+  return localAnalyze(text);
 };
 
 /**
@@ -102,59 +100,112 @@ const normalizeEmotion = (raw: Record<string, unknown>): EmotionVector => {
 };
 
 /**
- * 本地规则引擎：基于关键词的情绪分析（AI 不可用时的降级）
+ * 本地规则引擎：基于关键词+语义特征的情绪分析（AI 不可用时的降级）
  */
 const localAnalyze = (text: string): EmotionVector => {
   const t = text.toLowerCase();
 
-  // 情绪类型
-  const typeScores: Record<EmotionVector['type'], number> = {
-    longing: 0,
-    regret: 0,
-    relief: 0,
-    anxiety: 0,
-    loneliness: 0,
-    hope: 0,
-  };
+  // 情绪类型关键词（大幅扩充）
   const typeWords: Record<EmotionVector['type'], string[]> = {
-    longing: ['想', '念', '怀念', '思念', '记得', '曾经', '那年', '回不去', '眷恋'],
-    regret: ['遗憾', '后悔', '如果', '当初', '错过', '对不起', '可惜', '没来得及'],
-    relief: ['放下', '释然', '轻松', '终于', '过去了', '不再', '接受', '自由'],
-    anxiety: ['焦虑', '担心', '害怕', '压力', '睡不着', '紧张', '迷茫', '未来'],
-    loneliness: ['孤独', '一个人', '没人', '空虚', '疏离', '寂寞', '安静', '角落'],
-    hope: ['希望', '期待', '加油', '会好的', '梦想', '明天', '光', '相信'],
+    longing: [
+      '想', '念', '怀念', '思念', '记得', '曾经', '那年', '回不去', '眷恋',
+      '回忆', '想念', '忘不了', '舍不得', '从前', '那时候', '好久不见', '惦记',
+      '牵挂', '难忘', '过往', '旧时光', '往事', '舍不得', '留恋', '依依不舍',
+    ],
+    regret: [
+      '遗憾', '后悔', '如果', '当初', '错过', '对不起', '可惜', '没来得及',
+      '悔恨', '懊悔', '不该', '本可以', '要是', '怨自己', '亏欠', '抱歉',
+      '内疚', '自责', '无法挽回', '追悔莫及', '歉意', '愧疚',
+    ],
+    relief: [
+      '放下', '释然', '轻松', '终于', '过去了', '不再', '接受', '自由',
+      '解脱', '释怀', '放手', '算了', '随它去', '看开', '想通', '无所谓',
+      '不再纠结', '豁达', '洒脱', '随缘', '放开', '不管了',
+    ],
+    anxiety: [
+      '焦虑', '担心', '害怕', '压力', '睡不着', '紧张', '迷茫', '未来',
+      '不安', '烦躁', '心慌', '恐惧', '恐慌', '担忧', '不知所措', '崩溃',
+      '受不了', '撑不住', '怎么办', '好累', '喘不过气', '无从下手', '彷徨',
+    ],
+    loneliness: [
+      '孤独', '一个人', '没人', '空虚', '疏离', '寂寞', '安静', '角落',
+      '独自', '孤单', '落寞', '冷清', '无人', '形单影只', '孑然一身',
+      '被遗忘', '不被理解', '格格不入', '独处', '与世隔绝', '冷落',
+    ],
+    hope: [
+      '希望', '期待', '加油', '会好的', '梦想', '明天', '光', '相信',
+      '乐观', '向往', '憧憬', '信心', '美好', '未来可期', '一定可以',
+      '曙光', '新开始', '充满', '盼望', '越来越好', '努力', '坚持',
+    ],
+  };
+
+  const typeScores: Record<EmotionVector['type'], number> = {
+    longing: 0, regret: 0, relief: 0, anxiety: 0, loneliness: 0, hope: 0,
   };
   (Object.keys(typeWords) as EmotionVector['type'][]).forEach((k) => {
     typeScores[k] = typeWords[k].filter((w) => t.includes(w)).length;
   });
-  const type = (Object.keys(typeScores) as EmotionVector['type'][]).reduce((a, b) =>
-    typeScores[a] > typeScores[b] ? a : b,
-  );
 
-  // 温度
-  const warmWords = ['爱', '喜欢', '温暖', '开心', '幸福', '感动', '感谢', '美好', '希望', '阳光'];
-  const coldWords = ['孤独', '难过', '悲伤', '痛苦', '绝望', '寒冷', '黑暗', '失落', '无助', '抑郁'];
+  // 选取得分最高的情绪类型
+  const maxScore = Math.max(...Object.values(typeScores));
+  let type: EmotionVector['type'];
+  if (maxScore > 0) {
+    // 有匹配 → 取最高分（平局时取第一个）
+    type = (Object.keys(typeScores) as EmotionVector['type'][]).find(
+      (k) => typeScores[k] === maxScore,
+    )!;
+  } else {
+    // 无关键词匹配 → 基于文本特征哈希兜底，确保不同文本映射不同情绪
+    const types: EmotionVector['type'][] = ['longing', 'regret', 'relief', 'anxiety', 'loneliness', 'hope'];
+    let hash = 0;
+    for (let i = 0; i < text.length; i++) {
+      hash = ((hash << 5) - hash) + text.charCodeAt(i);
+      hash |= 0;
+    }
+    type = types[Math.abs(hash) % types.length];
+  }
+
+  // 温度关键词（扩充）
+  const warmWords = [
+    '爱', '喜欢', '温暖', '开心', '幸福', '感动', '感谢', '美好', '希望', '阳光',
+    '快乐', '感恩', '满足', '喜悦', '甜蜜', '热情', '灿烂', '美好', '温馨', '治愈',
+    '笑', '暖', '晴', '花', '春', '晨', '光',
+  ];
+  const coldWords = [
+    '孤独', '难过', '悲伤', '痛苦', '绝望', '寒冷', '黑暗', '失落', '无助', '抑郁',
+    '心碎', '泪', '雨', '冬', '夜', '阴', '暗', '冷', '冰', '灰',
+    '沉重', '窒息', '麻木', '崩溃', '哭', '疼', '伤', '死',
+  ];
   const warmCount = warmWords.filter((w) => t.includes(w)).length;
   const coldCount = coldWords.filter((w) => t.includes(w)).length;
   let temperature: EmotionVector['temperature'] = 'neutral';
   if (warmCount > coldCount) temperature = 'warm';
   else if (coldCount > warmCount) temperature = 'cold';
 
-  // 重量
+  // 重量：基于冷词数量 + 文本长度
   const weight = Math.max(
     1,
-    Math.min(10, Math.round(3 + coldCount * 0.8 + (text.length > 50 ? 1 : 0))),
+    Math.min(10, Math.round(3 + coldCount * 0.7 + warmCount * 0.3 + (text.length > 30 ? 1 : 0) + (text.length > 80 ? 1 : 0))),
   );
 
   // 时间感
   let timeFeel: EmotionVector['timeFeel'] = 'present';
-  const pastWords = ['曾经', '以前', '过去', '小时候', '那年', '回忆', '怀念', '记得'];
-  const futureWords = ['未来', '希望', '期待', '明天', '以后', '想要', '梦想', '即将'];
-  if (pastWords.some((w) => t.includes(w))) timeFeel = 'past';
-  else if (futureWords.some((w) => t.includes(w))) timeFeel = 'future';
+  const pastWords = [
+    '曾经', '以前', '过去', '小时候', '那年', '回忆', '怀念', '记得',
+    '从前', '当时', '往日', '旧', '往事', '往昔', '曾经',
+  ];
+  const futureWords = [
+    '未来', '希望', '期待', '明天', '以后', '想要', '梦想', '即将',
+    '将来', '会', '总会', '有一天', '总有一天', '不远', '前方',
+  ];
+  const pastCount = pastWords.filter((w) => t.includes(w)).length;
+  const futureCount = futureWords.filter((w) => t.includes(w)).length;
+  if (pastCount > futureCount) timeFeel = 'past';
+  else if (futureCount > pastCount) timeFeel = 'future';
 
-  // 强度
-  const intensity = Math.max(1, Math.min(10, Math.round(5 + coldCount * 0.6 + warmCount * 0.4)));
+  // 强度：基于情绪词密度 + 冷暖词数量
+  const totalEmotionWords = maxScore + warmCount + coldCount;
+  const intensity = Math.max(1, Math.min(10, Math.round(4 + totalEmotionWords * 0.8)));
 
   return { type, temperature, weight, timeFeel, intensity };
 };

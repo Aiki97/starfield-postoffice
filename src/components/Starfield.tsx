@@ -192,13 +192,13 @@ export const Starfield = () => {
   });
 
   // Raycaster 点击检测
-  const { raycaster, camera } = useThree();
+  const { raycaster, camera, gl } = useThree();
 
   const handleClick = useCallback(
     (event: ThreeEvent<MouseEvent>) => {
       if (!geometry) return;
 
-      const rect = (event.target as HTMLElement).getBoundingClientRect();
+      const rect = gl.domElement.getBoundingClientRect();
       const mouse = new Vector2(
         ((event.clientX - rect.left) / rect.width) * 2 - 1,
         -((event.clientY - rect.top) / rect.height) * 2 + 1,

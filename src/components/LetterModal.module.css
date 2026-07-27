@@ -197,6 +197,34 @@
   color: #e0ecf8;
 }
 
+.resultActions {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.shareBtn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 24px;
+  border-radius: 12px;
+  border: 1px solid rgba(167, 139, 250, 0.35);
+  background: linear-gradient(135deg, rgba(124, 140, 248, 0.15) 0%, rgba(167, 139, 250, 0.1) 100%);
+  color: #a78bfa;
+  font-size: 15px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.shareBtn:hover {
+  background: linear-gradient(135deg, rgba(124, 140, 248, 0.25) 0%, rgba(167, 139, 250, 0.2) 100%);
+  border-color: rgba(167, 139, 250, 0.5);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 20px rgba(124, 140, 248, 0.2);
+}
+
 /* ---- 动画 ---- */
 @keyframes fadeIn {
   from { opacity: 0; }

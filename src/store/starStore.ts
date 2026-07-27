@@ -3,7 +3,7 @@ import type { StarData } from '../utils/parseHYG';
 
 /** 情绪维度参数 */
 export interface EmotionVector {
-  type: 'longing' | 'regret' | 'anxiety' | 'loneliness' | 'hope' | 'regret' | 'relief';
+  type: 'longing' | 'regret' | 'anxiety' | 'loneliness' | 'hope' | 'relief';
   temperature: 'warm' | 'neutral' | 'cold';
   weight: number;
   timeFeel: 'past' | 'present' | 'future';
@@ -108,6 +108,47 @@ interface StarStore {
 
   loading: boolean;
   setLoading: (loading: boolean) => void;
+
+  /** 手势缩放 */
+  isCameraOpen: boolean;
+  setIsCameraOpen: (open: boolean) => void;
+  handZoomLevel: number; // 0=最远, 1=最近
+  setHandZoomLevel: (level: number) => void;
+  handDetected: boolean;
+  setHandDetected: (detected: boolean) => void;
+
+  /** 手势类型 */
+  handGesture: string; // 'none' | 'pinch' | 'openPalm' | 'fist' | 'swipeLeft' | 'swipeRight' | 'swipeUp' | 'swipeDown'
+  setHandGesture: (gesture: string) => void;
+  /** 滑动旋转增量 */
+  handRotation: number;
+  addHandRotation: (delta: number) => void;
+  /** 滑动倾斜增量 */
+  handTilt: number;
+  addHandTilt: (delta: number) => void;
+
+  /** 交互模式激活状态 */
+  interactionActive: boolean;
+  setInteractionActive: (active: boolean) => void;
+
+  /** 激活刚完成（宽限期，避免激活时的张开手掌立即触发重置） */
+  activationJustCompleted: boolean;
+  setActivationJustCompleted: (v: boolean) => void;
+
+  /** 手部位置（归一化 0-1，用于直接映射相机旋转） */
+  handPositionX: number;
+  handPositionY: number;
+  setHandPosition: (x: number, y: number) => void;
+
+  /** 星星聚焦模式：写完信后相机锁定在星星上，捏合手势抓取星星 */
+  starFocusMode: boolean;
+  setStarFocusMode: (v: boolean) => void;
+  focusStarId: number | null;
+  setFocusStarId: (id: number | null) => void;
+
+  /** 相机飞行目标附带情绪（用于情绪定位偏移） */
+  cameraTargetEmotion: string | null;
+  setCameraTargetEmotion: (e: string | null) => void;
 }
 
 export const useStarStore = create<StarStore>((set, get) => ({
@@ -161,4 +202,41 @@ export const useStarStore = create<StarStore>((set, get) => ({
 
   loading: false,
   setLoading: (loading) => set({ loading }),
+
+  isCameraOpen: false,
+  setIsCameraOpen: (open) => set({ isCameraOpen: open }),
+  handZoomLevel: 0.5,
+  setHandZoomLevel: (level) => set({ handZoomLevel: level }),
+  handDetected: false,
+  setHandDetected: (detected) => set({ handDetected: detected }),
+
+  handGesture: 'none',
+  setHandGesture: (gesture) => set({ handGesture: gesture }),
+  handRotation: 0,
+  addHandRotation: (delta) => set((s) => ({ handRotation: s.handRotation + delta })),
+  handTilt: 0,
+  addHandTilt: (delta) => set((s) => ({ handTilt: s.handTilt + delta })),
+
+  /** 交互模式激活（张开手掌1秒触发） */
+  interactionActive: false,
+  setInteractionActive: (active) => set({ interactionActive: active }),
+
+  /** 激活刚完成宽限期 */
+  activationJustCompleted: false,
+  setActivationJustCompleted: (v) => set({ activationJustCompleted: v }),
+
+  /** 手部位置 */
+  handPositionX: 0.5,
+  handPositionY: 0.5,
+  setHandPosition: (x, y) => set({ handPositionX: x, handPositionY: y }),
+
+  /** 星星聚焦模式 */
+  starFocusMode: false,
+  setStarFocusMode: (v) => set({ starFocusMode: v }),
+  focusStarId: null,
+  setFocusStarId: (id) => set({ focusStarId: id }),
+
+  /** 相机飞行目标附带情绪 */
+  cameraTargetEmotion: null,
+  setCameraTargetEmotion: (e) => set({ cameraTargetEmotion: e }),
 }));

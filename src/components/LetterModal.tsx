@@ -3,6 +3,7 @@ import { useStarStore, type EmotionVector } from '../store/starStore';
 import { analyzeAndMatchStar } from '../utils/emotionAnalyzer';
 import { submitStar } from '../utils/api';
 import type { StarData } from '../utils/parseHYG';
+import { ShareCard } from './ShareCard';
 import s from './LetterModal.module.css';
 
 const EMOTION_LABELS: Record<string, string> = {
@@ -21,11 +22,16 @@ export const LetterModal = () => {
   const addLetter = useStarStore((state) => state.addLetter);
   const setSelectedStar = useStarStore((state) => state.setSelectedStar);
   const setCameraTarget = useStarStore((state) => state.setCameraTarget);
+  const setFocusStarId = useStarStore((state) => state.setFocusStarId);
+  const setCameraTargetEmotion = useStarStore((state) => state.setCameraTargetEmotion);
 
   const [error, setError] = useState('');
   const [matchedStar, setMatchedStar] = useState<StarData | null>(null);
   const [matchedEmotion, setMatchedEmotion] = useState<string>('');
+  const [matchedEmotionType, setMatchedEmotionType] = useState<string>('');
+  const [matchedStarId, setMatchedStarId] = useState<number>(0);
   const [phase, setPhase] = useState<'write' | 'analyzing' | 'result'>('write');
+  const [showShare, setShowShare] = useState(false);
 
   if (!isOpen) return null;
 
@@ -84,6 +90,8 @@ export const LetterModal = () => {
 
       setSelectedStar(matched);
       setMatchedStar(matched);
+      setMatchedStarId(matched.id);
+      setMatchedEmotionType(emotion.type);
       setMatchedEmotion(
         `${EMOTION_LABELS[emotion.type] || emotion.type} · 强度 ${emotion.intensity} · 重量 ${emotion.weight}`,
       );
@@ -92,7 +100,11 @@ export const LetterModal = () => {
       setTimeout(() => setPhase('result'), 1200);
 
       // 再延迟飞向星星
-      setTimeout(() => setCameraTarget(matched.position), 2800);
+      setTimeout(() => {
+        setCameraTarget(matched.position);
+        setFocusStarId(matched.id);
+        setCameraTargetEmotion(emotion.type); // 情绪类型用于定位偏移
+      }, 2800);
     } catch {
       setAnalyzing(false);
       setError('分析过程中出错了');
@@ -184,12 +196,38 @@ export const LetterModal = () => {
               <br />
               光谱型 {matchedStar.spectrum || '—'} · 赤经 {matchedStar.ra.toFixed(1)}°
             </div>
-            <button className={s.resultBtn} onClick={close}>
-              静静注视它
-            </button>
+            <div className={s.resultActions}>
+              <button className={s.resultBtn} onClick={close}>
+                静静注视它
+              </button>
+              <button className={s.shareBtn} onClick={() => setShowShare(true)}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <circle cx="18" cy="5" r="3" />
+                  <circle cx="6" cy="12" r="3" />
+                  <circle cx="18" cy="19" r="3" />
+                  <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" />
+                  <line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
+                </svg>
+                分享星辰
+              </button>
+            </div>
           </div>
         )}
       </div>
+
+      {/* 分享卡片 */}
+      {matchedStar && (
+        <ShareCard
+          text={currentLetter}
+          emotionType={matchedEmotionType}
+          emotionIntensity={5}
+          emotionWeight={5}
+          star={matchedStar}
+          starId={matchedStarId}
+          isOpen={showShare}
+          onClose={() => setShowShare(false)}
+        />
+      )}
     </div>
   );
 };
