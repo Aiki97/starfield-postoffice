@@ -30,6 +30,8 @@ export const LetterModal = () => {
   const [matchedEmotion, setMatchedEmotion] = useState<string>('');
   const [matchedEmotionType, setMatchedEmotionType] = useState<string>('');
   const [matchedStarId, setMatchedStarId] = useState<number>(0);
+  const [matchedEmotionIntensity, setMatchedEmotionIntensity] = useState<number>(5);
+  const [matchedEmotionWeight, setMatchedEmotionWeight] = useState<number>(5);
   const [phase, setPhase] = useState<'write' | 'analyzing' | 'result'>('write');
   const [showShare, setShowShare] = useState(false);
 
@@ -92,6 +94,8 @@ export const LetterModal = () => {
       setMatchedStar(matched);
       setMatchedStarId(matched.id);
       setMatchedEmotionType(emotion.type);
+      setMatchedEmotionIntensity(emotion.intensity);
+      setMatchedEmotionWeight(emotion.weight);
       setMatchedEmotion(
         `${EMOTION_LABELS[emotion.type] || emotion.type} · 强度 ${emotion.intensity} · 重量 ${emotion.weight}`,
       );
@@ -220,8 +224,8 @@ export const LetterModal = () => {
         <ShareCard
           text={currentLetter}
           emotionType={matchedEmotionType}
-          emotionIntensity={5}
-          emotionWeight={5}
+          emotionIntensity={matchedEmotionIntensity}
+          emotionWeight={matchedEmotionWeight}
           star={matchedStar}
           starId={matchedStarId}
           isOpen={showShare}

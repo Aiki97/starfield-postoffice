@@ -1,4 +1,4 @@
-import { useRef, useCallback, useState } from 'react';
+import { useRef, useCallback, useState, useEffect } from 'react';
 import type { StarData } from '../utils/parseHYG';
 import s from './ShareCard.module.css';
 
@@ -38,9 +38,9 @@ export const ShareCard = ({
   const [previewUrl, setPreviewUrl] = useState('');
 
   /** 绘制卡片到 Canvas */
-  const drawCard = useCallback(() => {
+  const drawCard = useCallback((): string => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas) return '';
 
     const W = 600;
     const H = 800;
@@ -55,12 +55,16 @@ export const ShareCard = ({
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, W, H);
 
-    // 2. 随机星星
+    // 2. 随机星星（使用固定种子确保每次渲染一致）
+    const seededRandom = (seed: number) => {
+      const x = Math.sin(seed) * 10000;
+      return x - Math.floor(x);
+    };
     for (let i = 0; i < 200; i++) {
-      const sx = Math.random() * W;
-      const sy = Math.random() * H;
-      const sr = Math.random() * 1.5 + 0.3;
-      const sa = Math.random() * 0.6 + 0.2;
+      const sx = seededRandom(i * 3) * W;
+      const sy = seededRandom(i * 3 + 1) * H;
+      const sr = seededRandom(i * 3 + 2) * 1.5 + 0.3;
+      const sa = seededRandom(i * 3 + 3) * 0.6 + 0.2;
       ctx.beginPath();
       ctx.arc(sx, sy, sr, 0, Math.PI * 2);
       ctx.fillStyle = `rgba(255,255,255,${sa})`;
@@ -92,7 +96,7 @@ export const ShareCard = ({
     ctx.textAlign = 'center';
     ctx.fillText('星穹邮局', W / 2, 280);
 
-    // 6. 情绪标签
+    // 6. 情绪标签（用 fillRect 代替 roundRect 兼容更多浏览器）
     const label = EMOTION_LABELS[emotionType] || emotionType;
     ctx.font = 'bold 20px "PingFang SC", "Microsoft YaHei", sans-serif';
     const labelWidth = ctx.measureText(label).width + 40;
@@ -100,9 +104,7 @@ export const ShareCard = ({
     const labelY = 310;
 
     ctx.fillStyle = `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, 0.2)`;
-    ctx.beginPath();
-    ctx.roundRect(labelX, labelY - 14, labelWidth, 32, 16);
-    ctx.fill();
+    drawRoundRect(ctx, labelX, labelY - 14, labelWidth, 32, 16);
 
     ctx.fillStyle = `rgb(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)})`;
     ctx.fillText(label, W / 2, labelY + 10);
@@ -170,33 +172,46 @@ export const ShareCard = ({
       ctx.fillText(item[1], ix + 60, iy);
     });
 
-    // 11. 底部
+    // 11. 底部 - 使用当前实际域名
+    const hostName = window.location.hostname || 'gxniuma.cn';
     const footerY = H - 40;
     ctx.fillStyle = '#555577';
     ctx.font = '13px "PingFang SC", "Microsoft YaHei", sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('gxniuma.cn · 把情绪寄给真实星空', W / 2, footerY);
+    ctx.fillText(`${hostName} · 把情绪寄给真实星空`, W / 2, footerY);
 
-    // 生成预览
-    setPreviewUrl(canvas.toDataURL('image/png'));
+    // 返回 data URL
+    return canvas.toDataURL('image/png');
   }, [star, starId, text, emotionType, emotionIntensity, emotionWeight]);
+
+  /** 弹窗打开时自动绘制预览 */
+  useEffect(() => {
+    if (isOpen) {
+      // 延迟一帧确保 canvas 已挂载
+      requestAnimationFrame(() => {
+        const url = drawCard();
+        setPreviewUrl(url);
+      });
+    } else {
+      setPreviewUrl('');
+    }
+  }, [isOpen, drawCard]);
 
   /** 下载图片 */
   const handleDownload = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    drawCard();
+    if (!previewUrl) return;
     const link = document.createElement('a');
     link.download = `星穹邮局_HYG-${starId}.png`;
-    link.href = canvas.toDataURL('image/png');
+    link.href = previewUrl;
     link.click();
-  }, [starId, drawCard]);
+  }, [starId, previewUrl]);
 
   /** 复制分享链接 */
   const handleCopyLink = useCallback(async () => {
+    const origin = window.location.origin;
     try {
       await navigator.clipboard.writeText(
-        `我在星穹邮局将心事寄给了 HYG-${starId} 号恒星，来看看你的专属星辰 👉 https://gxniuma.cn`,
+        `我在星穹邮局将心事寄给了 HYG-${starId} 号恒星，来看看你的专属星辰 👉 ${origin}`,
       );
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
@@ -277,4 +292,23 @@ function wrapText(
   }
   if (current) lines.push(current);
   return lines;
+}
+
+/** 绘制圆角矩形（兼容不支持 roundRect 的浏览器） */
+function drawRoundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number, y: number, w: number, h: number, r: number,
+) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.arcTo(x + w, y, x + w, y + r, r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+  ctx.lineTo(x + r, y + h);
+  ctx.arcTo(x, y + h, x, y + h - r, r);
+  ctx.lineTo(x, y + r);
+  ctx.arcTo(x, y, x + r, y, r);
+  ctx.closePath();
+  ctx.fill();
 }

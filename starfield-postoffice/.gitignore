@@ -1,0 +1,31 @@
+node_modules/
+dist/
+.env
+*.log
+.DS_Store
+.vscode/
+.vercel/
+
+# SQLite 数据库文件（太大，不提交）
+star_post.db
+*.db
+
+# HYG 星表原始 CSV（太大，不提交，让用户自己下载）
+public/hygdata_v3.csv
+athyg_v3/hyglike_from_athyg_v32.csv.gz
+
+# 演示/比赛材料（太大，不提交到代码仓库）
+星穹邮局_初赛作品.zip
+demo_zip/
+*.png
+*.jpg
+screenshot_*
+crawled-articles-consolidated.html
+starfield-postoffice-resources.html
+DEMO_POST.md
+POST_CONTENT.md
+tsconfig.tsbuildinfo
+
+# 临时文件
+*.tmp
+*.bak

@@ -253,6 +253,9 @@ interface EmotionResult {
   weight: number;
   timeFeel: string;
   intensity: number;
+  valence: number;
+  arousal: number;
+  dominance: number;
 }
 
 const analyzeEmotionLocal = (text: string): EmotionResult => {
@@ -347,7 +350,19 @@ const analyzeEmotionLocal = (text: string): EmotionResult => {
   const totalEmotionWords = maxScore + warmCount + coldCount;
   const intensity = Math.max(1, Math.min(10, Math.round(4 + totalEmotionWords * 0.8)));
 
-  return { type, temperature, weight, timeFeel, intensity };
+  // VAD 连续维度
+  const vadMap: Record<string, { v: number; a: number; d: number }> = {
+    longing: { v: 4.0, a: 3.5, d: 3.0 }, regret: { v: 2.5, a: 4.0, d: 2.0 },
+    relief: { v: 7.0, a: 3.0, d: 6.5 }, anxiety: { v: 2.0, a: 8.0, d: 2.5 },
+    loneliness: { v: 2.0, a: 2.5, d: 2.0 }, hope: { v: 7.5, a: 6.5, d: 6.0 },
+  };
+  const vad = vadMap[type] || { v: 5, a: 5, d: 5 };
+  const intensityFactor = intensity / 5;
+  const valence = Math.max(1, Math.min(10, Math.round(vad.v + (temperature === 'warm' ? 1.5 : temperature === 'cold' ? -1.5 : 0))));
+  const arousal = Math.max(1, Math.min(10, Math.round(vad.a * intensityFactor)));
+  const dominance = Math.max(1, Math.min(10, Math.round(vad.d + (temperature === 'warm' ? 1 : temperature === 'cold' ? -1 : 0))));
+
+  return { type, temperature, weight, timeFeel, intensity, valence, arousal, dominance };
 };
 
 // ============================================================

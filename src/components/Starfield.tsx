@@ -51,7 +51,7 @@ const starFragmentShader = /* glsl */ `
   varying vec3 vColor;
 
   void main() {
-    vec4 texColor = texture2D(uTexture, gl_PointCoord);
+    vec4 texColor = texture(uTexture, gl_PointCoord);
     if (texColor.a < 0.05) discard;
 
     float alpha = texColor.a * vBrightness;
@@ -81,13 +81,14 @@ const glowVertexShader = /* glsl */ `
 
 const glowFragmentShader = /* glsl */ `
   uniform sampler2D uTexture;
+  uniform float uTime;
 
   varying vec3 vColor;
 
   void main() {
-    vec4 texColor = texture2D(uTexture, gl_PointCoord);
+    vec4 texColor = texture(uTexture, gl_PointCoord);
     if (texColor.a < 0.02) discard;
-    float pulse = 0.6 + 0.2 * sin(uTime * 2.0) * 0.0; // disable extra pulse for perf
+    float pulse = 0.6 + 0.2 * sin(uTime * 2.0) * 0.0;
     gl_FragColor = vec4(vColor * 1.5, texColor.a * pulse + 0.3);
   }
 `;
@@ -183,6 +184,8 @@ export const Starfield = () => {
     g.add(points);
 
     console.log(`🌟 Starfield: 渲染 ${count.toLocaleString()} 颗恒星（优化版 Shader）`);
+    materialRef.current = mat;
+    groupRef.current = g;
     return { group: g, geometry: geo, material: mat };
   }, [stars]);
 
@@ -260,6 +263,7 @@ const SelectedStarGlow = ({ star }: { star: StarData }) => {
       blending: AdditiveBlending,
     });
 
+    matRef.current = mat;
     return new ThreePoints(geo, mat);
   }, [star]);
 
