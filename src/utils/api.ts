@@ -57,6 +57,9 @@ export interface PublicStarItem {
   weight: number;
   time_feel: string;
   intensity: number;
+  valence: number;
+  arousal: number;
+  dominance: number;
   star_id: number;
   created_at: string;
   ra: number;
@@ -86,6 +89,9 @@ export interface MyStarItem {
   weight: number;
   time_feel: string;
   intensity: number;
+  valence: number;
+  arousal: number;
+  dominance: number;
   star_id: number;
   is_public: number;
   created_at: string;

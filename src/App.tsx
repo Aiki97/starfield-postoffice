@@ -8,7 +8,7 @@ import { HandZoom } from './components/HandZoom';
 import { LetterModal } from './components/LetterModal';
 import { useStarStore, ECHO_LABELS, type EmotionVector } from './store/starStore';
 import type { EchoType } from './store/starStore';
-import { parseHYG } from './utils/parseHYG';
+import { parseHYG, type StarData } from './utils/parseHYG';
 import { generateStarCatalog } from './utils/starCatalogGenerator';
 import { loadStarsBinary, loadStarsCSV } from './utils/starLoader';
 import { getPublicStars, sendEcho } from './utils/api';
@@ -46,20 +46,37 @@ function App() {
   useEffect(() => {
     setLoading(true);
     
-    // 增量写入：每批星星就绪时立即更新 store
-    const onStarsReady = (newStars: typeof stars) => {
+    // P0 性能修复：节流批量写入 store，避免每批都触发 Starfield 完整几何体重建
+    // 83k 星分 17 批 → 节流后合并为 ~3-4 次 store 更新
+    let pendingStars: StarData[] = [];
+    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+    
+    const flushStars = () => {
+      if (pendingStars.length === 0) return;
       const currentStars = useStarStore.getState().stars;
-      // 合并去重（亮星已写入，暗星追加）
       const existingIds = new Set(currentStars.map(s => s.id));
-      const uniqueNew = newStars.filter(s => !existingIds.has(s.id));
-      const merged = [...currentStars, ...uniqueNew];
-      useStarStore.getState().setStars(merged);
+      const uniqueNew = pendingStars.filter(s => !existingIds.has(s.id));
+      if (uniqueNew.length > 0) {
+        const merged = [...currentStars, ...uniqueNew];
+        useStarStore.getState().setStars(merged);
+      }
+      pendingStars = [];
+      throttleTimer = null;
+    };
+    
+    const onStarsReady = (newStars: StarData[]) => {
+      pendingStars.push(...newStars);
+      if (!throttleTimer) {
+        throttleTimer = setTimeout(flushStars, 400); // 400ms 节流
+      }
     };
     
     // 进度回调
     const onProgress = (p: { phase: string; loaded: number; total: number; percent: number }) => {
       if (p.phase === 'bright') {
         console.log(`🌟 亮星已加载：${p.loaded.toLocaleString()} 颗，可交互`);
+        // 亮星立即 flush（不等待节流）
+        flushStars();
         setLoading(false); // 亮星加载完就解除 loading，暗星后台继续
       }
     };
@@ -67,7 +84,8 @@ function App() {
     // 优先尝试二进制加载
     loadStarsBinary(onProgress, onStarsReady)
       .then((data) => {
-        // 最终确保所有数据写入
+        // 最终 flush 所有剩余 + 确保完整数据
+        flushStars();
         setStars(data);
         console.log(`✨ 二进制星表加载完成：${data.length.toLocaleString()} 颗恒星`);
       })
@@ -85,6 +103,10 @@ function App() {
             setLoading(false);
           });
       });
+    
+    return () => {
+      if (throttleTimer) clearTimeout(throttleTimer);
+    };
   }, [setStars, setLoading]);
 
   // 从后端拉取公开星穹数据
@@ -101,9 +123,9 @@ function App() {
                 weight: item.weight,
                 timeFeel: item.time_feel as EmotionVector['timeFeel'],
                 intensity: item.intensity,
-                valence: 5,  // 后端暂不返回 VAD，使用默认值
-                arousal: 5,
-                dominance: 5,
+                valence: item.valence ?? 5,
+                arousal: item.arousal ?? 5,
+                dominance: item.dominance ?? 5,
               },
               createdAt: new Date(item.created_at).getTime(),
               echoes: {

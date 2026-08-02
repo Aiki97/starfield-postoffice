@@ -124,8 +124,8 @@ export const Starfield = () => {
   const stars = useStarStore((state) => state.stars);
   const selectedStar = useStarStore((state) => state.selectedStar);
   const setSelectedStar = useStarStore((state) => state.setSelectedStar);
-  const groupRef = useRef<Group>(null);
-  const materialRef = useRef<ShaderMaterial>(null);
+  const groupRef = useRef<Group | null>(null);
+  const materialRef = useRef<ShaderMaterial | null>(null);
 
   // 构建 geometry + shader material（仅依赖 stars 变化）
   const { group, geometry, material } = useMemo(() => {
@@ -189,14 +189,10 @@ export const Starfield = () => {
     return { group: g, geometry: geo, material: mat };
   }, [stars]);
 
-  // 动画帧：更新时间 uniform + 缓慢自转
-  useFrame((state, delta) => {
+  // 动画帧：更新时间 uniform（不再自转，相机轨道控制已提供旋转体验）
+  useFrame((state) => {
     if (materialRef.current) {
       materialRef.current.uniforms.uTime.value = state.clock.elapsedTime;
-    }
-    if (groupRef.current) {
-      // 缓慢自转，营造宇宙感
-      groupRef.current.rotation.y += delta * 0.008;
     }
   });
 
@@ -241,7 +237,7 @@ export const Starfield = () => {
 // ============================================================
 
 const SelectedStarGlow = ({ star }: { star: StarData }) => {
-  const matRef = useRef<ShaderMaterial>(null);
+  const matRef = useRef<ShaderMaterial | null>(null);
 
   const glowPoints = useMemo(() => {
     const tex = createCircleTexture();

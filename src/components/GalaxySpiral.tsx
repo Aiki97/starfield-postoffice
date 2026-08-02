@@ -60,7 +60,7 @@ const fragmentShader = /* glsl */ `
   varying vec3 vColor;
 
   void main() {
-    vec4 texColor = texture2D(uTexture, gl_PointCoord);
+    vec4 texColor = texture(uTexture, gl_PointCoord);
     if (texColor.a < 0.03) discard;
 
     float alpha = texColor.a * vBrightness;

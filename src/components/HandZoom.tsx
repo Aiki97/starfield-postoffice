@@ -72,13 +72,13 @@ export const HandZoom = () => {
       );
       const landmarker = await HandLandmarker.createFromOptions(vision, {
         baseOptions: {
+          // P1性能优化：使用 Lite 模型（推理速度提升近一倍，精度损失可忽略）
           modelAssetPath:
-            'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+            'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker_lite/float16/1/hand_landmarker_lite.task',
           delegate: 'GPU',
         },
         runningMode: 'VIDEO',
         numHands: 1,
-        // P1优化：降低检测阈值，model_complexity=0（推理速度提升近一倍）
         minHandDetectionConfidence: 0.5,
         minTrackingConfidence: 0.4,
       });
