@@ -733,7 +733,7 @@ if (existsSync(DIST_PATH)) {
 // 启动
 // ============================================================
 
-const PORT = parseInt(process.env.PORT || '3001', 10);
+const PORT = parseInt(process.env.PORT || '80', 10);
 
 initDB().then(() => {
   app.listen(PORT, () => {
