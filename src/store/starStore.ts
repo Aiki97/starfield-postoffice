@@ -8,6 +8,10 @@ export interface EmotionVector {
   weight: number;
   timeFeel: 'past' | 'present' | 'future';
   intensity: number;
+  /** 论文2: 连续情绪维度 VAD (Valence-Arousal-Dominance) */
+  valence: number;   // 效价：1(极负) ~ 10(极正)
+  arousal: number;   // 唤醒度：1(极平静) ~ 10(极兴奋)
+  dominance: number; // 支配感：1(完全失控) ~ 10(完全掌控)
 }
 
 /** 回声类型 */
@@ -62,14 +66,14 @@ const saveLetters = (letters: StarLetter[]) => {
 
 // 预置的公开星穹数据（模拟他人投递）
 const PRESET_PUBLIC_STARS: PublicStar[] = [
-  { starId: 1001, emotion: { type: 'longing', temperature: 'cold', weight: 7, timeFeel: 'past', intensity: 8 }, createdAt: Date.now() - 86400000 * 3, echoes: { same: 12, understand: 8, better: 3, cheer: 5 } },
-  { starId: 2045, emotion: { type: 'loneliness', temperature: 'cold', weight: 9, timeFeel: 'present', intensity: 6 }, createdAt: Date.now() - 86400000 * 1, echoes: { same: 23, understand: 15, better: 7, cheer: 11 } },
-  { starId: 3102, emotion: { type: 'hope', temperature: 'warm', weight: 3, timeFeel: 'future', intensity: 7 }, createdAt: Date.now() - 86400000 * 5, echoes: { same: 5, understand: 3, better: 18, cheer: 22 } },
-  { starId: 4088, emotion: { type: 'regret', temperature: 'neutral', weight: 8, timeFeel: 'past', intensity: 9 }, createdAt: Date.now() - 86400000 * 2, echoes: { same: 19, understand: 14, better: 6, cheer: 4 } },
-  { starId: 5067, emotion: { type: 'anxiety', temperature: 'cold', weight: 6, timeFeel: 'present', intensity: 5 }, createdAt: Date.now() - 86400000 * 0.5, echoes: { same: 9, understand: 6, better: 2, cheer: 3 } },
-  { starId: 6230, emotion: { type: 'relief', temperature: 'warm', weight: 2, timeFeel: 'present', intensity: 4 }, createdAt: Date.now() - 86400000 * 7, echoes: { same: 7, understand: 11, better: 15, cheer: 9 } },
-  { starId: 7415, emotion: { type: 'loneliness', temperature: 'cold', weight: 8, timeFeel: 'past', intensity: 7 }, createdAt: Date.now() - 86400000 * 4, echoes: { same: 31, understand: 22, better: 8, cheer: 12 } },
-  { starId: 8590, emotion: { type: 'hope', temperature: 'warm', weight: 4, timeFeel: 'future', intensity: 8 }, createdAt: Date.now() - 86400000 * 0.2, echoes: { same: 3, understand: 2, better: 9, cheer: 14 } },
+  { starId: 1001, emotion: { type: 'longing', temperature: 'cold', weight: 7, timeFeel: 'past', intensity: 8, valence: 3, arousal: 4, dominance: 2 }, createdAt: Date.now() - 86400000 * 3, echoes: { same: 12, understand: 8, better: 3, cheer: 5 } },
+  { starId: 2045, emotion: { type: 'loneliness', temperature: 'cold', weight: 9, timeFeel: 'present', intensity: 6, valence: 2, arousal: 2, dominance: 2 }, createdAt: Date.now() - 86400000 * 1, echoes: { same: 23, understand: 15, better: 7, cheer: 11 } },
+  { starId: 3102, emotion: { type: 'hope', temperature: 'warm', weight: 3, timeFeel: 'future', intensity: 7, valence: 8, arousal: 7, dominance: 7 }, createdAt: Date.now() - 86400000 * 5, echoes: { same: 5, understand: 3, better: 18, cheer: 22 } },
+  { starId: 4088, emotion: { type: 'regret', temperature: 'neutral', weight: 8, timeFeel: 'past', intensity: 9, valence: 2, arousal: 5, dominance: 2 }, createdAt: Date.now() - 86400000 * 2, echoes: { same: 19, understand: 14, better: 6, cheer: 4 } },
+  { starId: 5067, emotion: { type: 'anxiety', temperature: 'cold', weight: 6, timeFeel: 'present', intensity: 5, valence: 2, arousal: 8, dominance: 2 }, createdAt: Date.now() - 86400000 * 0.5, echoes: { same: 9, understand: 6, better: 2, cheer: 3 } },
+  { starId: 6230, emotion: { type: 'relief', temperature: 'warm', weight: 2, timeFeel: 'present', intensity: 4, valence: 7, arousal: 3, dominance: 6 }, createdAt: Date.now() - 86400000 * 7, echoes: { same: 7, understand: 11, better: 15, cheer: 9 } },
+  { starId: 7415, emotion: { type: 'loneliness', temperature: 'cold', weight: 8, timeFeel: 'past', intensity: 7, valence: 2, arousal: 3, dominance: 2 }, createdAt: Date.now() - 86400000 * 4, echoes: { same: 31, understand: 22, better: 8, cheer: 12 } },
+  { starId: 8590, emotion: { type: 'hope', temperature: 'warm', weight: 4, timeFeel: 'future', intensity: 8, valence: 8, arousal: 7, dominance: 7 }, createdAt: Date.now() - 86400000 * 0.2, echoes: { same: 3, understand: 2, better: 9, cheer: 14 } },
 ];
 
 interface StarStore {

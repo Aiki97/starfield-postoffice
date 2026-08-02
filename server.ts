@@ -456,7 +456,7 @@ const PRESET_PUBLIC_STARS = [
 // API 路由
 // ============================================================
 
-// 0. POST /api/analyze - 情绪分析（零成本本地引擎）
+// 0. POST /api/analyze - 情绪分析（论文级增强引擎）
 app.post('/api/analyze', (req, res) => {
   try {
     const { text } = req.body;
@@ -465,6 +465,25 @@ app.post('/api/analyze', (req, res) => {
     }
 
     const t = text.toLowerCase();
+
+    // 论文1: 语法敏感评分
+    const intensifiers: Record<string, number> = {
+      '非常': 3.0, '很': 2.0, '特别': 2.5, '极度': 4.0, '太': 3.0,
+      '超级': 3.0, '极其': 4.0, '十分': 2.5, '格外': 2.0, '异常': 3.0,
+      '无比': 4.0, '万分': 4.0, '相当': 2.0, '蛮': 1.5, '挺': 1.5,
+    };
+    const diminishers: Record<string, number> = {
+      '有点': 0.4, '稍微': 0.3, '略微': 0.3, '不太': 0.4, '些许': 0.3,
+    };
+    let syntaxMod = 1.0;
+    let negCount = 0;
+    for (const [w, wt] of Object.entries(intensifiers)) { if (t.includes(w)) syntaxMod *= wt; }
+    for (const [w, wt] of Object.entries(diminishers)) { if (t.includes(w)) syntaxMod *= wt; }
+    for (const neg of ['不', '没有', '不是', '别再', '不再', '从未', '绝不', '不要', '别', '没']) {
+      if (t.includes(neg)) negCount++;
+    }
+    if (negCount > 0 && negCount % 2 === 1) syntaxMod *= 0.3;
+    syntaxMod = Math.max(0.2, Math.min(5.0, syntaxMod));
 
     // 情绪类型关键词
     const typeWords: Record<string, string[]> = {
@@ -476,11 +495,17 @@ app.post('/api/analyze', (req, res) => {
       hope: ['希望', '期待', '加油', '会好的', '梦想', '明天', '光', '相信', '乐观', '向往', '憧憬', '信心', '美好', '未来可期', '一定可以', '曙光', '新开始', '充满', '盼望', '越来越好', '努力', '坚持'],
     };
 
-    const typeScores: Record<string, number> = {
-      longing: 0, regret: 0, relief: 0, anxiety: 0, loneliness: 0, hope: 0,
-    };
+    const typeScores: Record<string, number> = { longing: 0, regret: 0, relief: 0, anxiety: 0, loneliness: 0, hope: 0 };
     for (const [k, words] of Object.entries(typeWords)) {
-      typeScores[k] = words.filter((w) => t.includes(w)).length;
+      let score = 0;
+      for (const w of words) {
+        if (t.includes(w)) {
+          const idx = t.indexOf(w);
+          const posWeight = (idx < 20 || idx > t.length - 20) ? 1.3 : 1.0;
+          score += posWeight * syntaxMod;
+        }
+      }
+      typeScores[k] = score;
     }
 
     const maxScore = Math.max(...Object.values(typeScores));
@@ -490,39 +515,35 @@ app.post('/api/analyze', (req, res) => {
     } else {
       const types = ['longing', 'regret', 'relief', 'anxiety', 'loneliness', 'hope'];
       let hash = 0;
-      for (let i = 0; i < text.length; i++) {
-        hash = ((hash << 5) - hash) + text.charCodeAt(i);
-        hash |= 0;
-      }
+      for (let i = 0; i < text.length; i++) { hash = ((hash << 5) - hash) + text.charCodeAt(i); hash |= 0; }
       type = types[Math.abs(hash) % types.length];
     }
 
-    // 温度
     const warmWords = ['爱', '喜欢', '温暖', '开心', '幸福', '感动', '感谢', '美好', '希望', '阳光', '快乐', '感恩', '满足', '喜悦', '甜蜜', '热情', '灿烂', '温馨', '治愈', '笑', '暖', '晴', '花', '春', '晨', '光'];
     const coldWords = ['孤独', '难过', '悲伤', '痛苦', '绝望', '寒冷', '黑暗', '失落', '无助', '抑郁', '心碎', '泪', '雨', '冬', '夜', '阴', '暗', '冷', '冰', '灰', '沉重', '窒息', '麻木', '崩溃', '哭', '疼', '伤', '死'];
     const warmCount = warmWords.filter((w) => t.includes(w)).length;
     const coldCount = coldWords.filter((w) => t.includes(w)).length;
-    let temperature: string = 'neutral';
+    let temperature = 'neutral';
     if (warmCount > coldCount) temperature = 'warm';
     else if (coldCount > warmCount) temperature = 'cold';
 
-    // 重量
     const weight = Math.max(1, Math.min(10, Math.round(3 + coldCount * 0.7 + warmCount * 0.3 + (text.length > 30 ? 1 : 0) + (text.length > 80 ? 1 : 0))));
-
-    // 时间感
-    const pastWords = ['曾经', '以前', '过去', '小时候', '那年', '回忆', '怀念', '记得', '从前', '当时', '往日', '旧', '往事', '往昔'];
-    const futureWords = ['未来', '希望', '期待', '明天', '以后', '想要', '梦想', '即将', '将来', '会', '总会', '有一天', '总有一天', '不远', '前方'];
-    const pastCount = pastWords.filter((w) => t.includes(w)).length;
-    const futureCount = futureWords.filter((w) => t.includes(w)).length;
-    let timeFeel: string = 'present';
-    if (pastCount > futureCount) timeFeel = 'past';
-    else if (futureCount > pastCount) timeFeel = 'future';
-
-    // 强度
     const totalEmotionWords = maxScore + warmCount + coldCount;
-    const intensity = Math.max(1, Math.min(10, Math.round(4 + totalEmotionWords * 0.8)));
+    const intensity = Math.max(1, Math.min(10, Math.round((4 + totalEmotionWords * 0.8) * syntaxMod)));
 
-    res.json({ type, temperature, weight, timeFeel, intensity });
+    // 论文2: VAD 连续维度
+    const vadMap: Record<string, { v: number; a: number; d: number }> = {
+      longing: { v: 4.0, a: 3.5, d: 3.0 }, regret: { v: 2.5, a: 4.0, d: 2.0 },
+      relief: { v: 7.0, a: 3.0, d: 6.5 }, anxiety: { v: 2.0, a: 8.0, d: 2.5 },
+      loneliness: { v: 2.0, a: 2.5, d: 2.0 }, hope: { v: 7.5, a: 6.5, d: 6.0 },
+    };
+    const vad = vadMap[type] || { v: 5, a: 5, d: 5 };
+    const intensityFactor = intensity / 5;
+    const valence = Math.max(1, Math.min(10, Math.round(vad.v + (temperature === 'warm' ? 1.5 : temperature === 'cold' ? -1.5 : 0))));
+    const arousal = Math.max(1, Math.min(10, Math.round(vad.a * intensityFactor)));
+    const dominance = Math.max(1, Math.min(10, Math.round(vad.d + (temperature === 'warm' ? 1 : temperature === 'cold' ? -1 : 0))));
+
+    res.json({ type, temperature, weight, intensity, valence, arousal, dominance });
   } catch (e) {
     res.status(500).json({ error: '情绪分析失败' });
   }

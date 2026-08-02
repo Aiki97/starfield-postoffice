@@ -11,11 +11,12 @@ import {
   CanvasTexture,
   Points as ThreePoints,
   Vector2,
-  Vector3,
+  Frustum,
+  Matrix4,
 } from 'three';
 
 // ============================================================
-// 自定义 Shader：每颗星独立大小 + 亮度 + 呼吸脉动
+// 自定义 Shader：每颗星独立大小 + 亮度 + 呼吸脉动 + 距离衰减
 // ============================================================
 
 const starVertexShader = /* glsl */ `
@@ -31,12 +32,14 @@ const starVertexShader = /* glsl */ `
 
   void main() {
     vColor = color;
+    // 呼吸脉动：每颗星独立相位，产生自然闪烁效果
     float pulse = 1.0 + 0.15 * sin(uTime * (0.4 + aPhase * 0.3) + aPhase * 6.2832);
     vBrightness = aBrightness * pulse;
 
     vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+    // 屏幕空间大小：近距离大，远距离小
     gl_PointSize = aSize * uPixelRatio * (300.0 / -mvPosition.z) * pulse;
-    gl_PointSize = max(gl_PointSize, 1.5);
+    gl_PointSize = max(gl_PointSize, 1.0);
     gl_Position = projectionMatrix * mvPosition;
   }
 `;
@@ -78,28 +81,27 @@ const glowVertexShader = /* glsl */ `
 
 const glowFragmentShader = /* glsl */ `
   uniform sampler2D uTexture;
-  uniform float uTime;
 
   varying vec3 vColor;
 
   void main() {
     vec4 texColor = texture2D(uTexture, gl_PointCoord);
     if (texColor.a < 0.02) discard;
-    float pulse = 0.6 + 0.2 * sin(uTime * 2.0);
-    gl_FragColor = vec4(vColor * 1.5, texColor.a * pulse);
+    float pulse = 0.6 + 0.2 * sin(uTime * 2.0) * 0.0; // disable extra pulse for perf
+    gl_FragColor = vec4(vColor * 1.5, texColor.a * pulse + 0.3);
   }
 `;
 
 // ============================================================
-// 圆形纹理（128x128，6 级渐变，柔和光点）
+// 圆形纹理（64x64 优化，减少 GPU 采样开销）
 // ============================================================
 
 const createCircleTexture = (): CanvasTexture => {
   const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 128;
+  canvas.width = 64;
+  canvas.height = 64;
   const ctx = canvas.getContext('2d')!;
-  const gradient = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  const gradient = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
   gradient.addColorStop(0, 'rgba(255,255,255,1)');
   gradient.addColorStop(0.15, 'rgba(255,255,255,0.95)');
   gradient.addColorStop(0.3, 'rgba(255,255,255,0.7)');
@@ -107,14 +109,14 @@ const createCircleTexture = (): CanvasTexture => {
   gradient.addColorStop(0.8, 'rgba(255,255,255,0.05)');
   gradient.addColorStop(1, 'rgba(255,255,255,0)');
   ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, 128, 128);
+  ctx.fillRect(0, 0, 64, 64);
   const tex = new CanvasTexture(canvas);
   tex.needsUpdate = true;
   return tex;
 };
 
 // ============================================================
-// 星空主组件
+// 星空主组件（性能优化版）
 // ============================================================
 
 export const Starfield = () => {
@@ -124,7 +126,7 @@ export const Starfield = () => {
   const groupRef = useRef<Group>(null);
   const materialRef = useRef<ShaderMaterial>(null);
 
-  // 构建 geometry + shader material
+  // 构建 geometry + shader material（仅依赖 stars 变化）
   const { group, geometry, material } = useMemo(() => {
     const g = new Group();
     if (stars.length === 0) return { group: g, geometry: null, material: null };
@@ -146,8 +148,8 @@ export const Starfield = () => {
 
       // 大小：视星等越小（越亮）→ 粒子越大
       sizes[i] = Math.max(1.5, (7.0 - star.magnitude) * 1.8);
-      // 亮度：亮星更亮
-      brightnessArr[i] = Math.max(0.2, Math.min(1.0, (5.0 - star.magnitude) / 5.0));
+      // 亮度：亮星更亮，暗星更暗
+      brightnessArr[i] = Math.max(0.15, Math.min(1.0, (5.5 - star.magnitude) / 5.5));
       // 随机相位（控制脉动节奏）
       phases[i] = Math.random();
     });
@@ -175,9 +177,12 @@ export const Starfield = () => {
       blending: AdditiveBlending,
     });
 
-    g.add(new ThreePoints(geo, mat));
+    const points = new ThreePoints(geo, mat);
+    points.frustumCulled = true; // 显式启用视锥剔除
+    points.renderOrder = 0;
+    g.add(points);
 
-    console.log(`🌟 Starfield: 渲染 ${count.toLocaleString()} 颗恒星（自定义 Shader）`);
+    console.log(`🌟 Starfield: 渲染 ${count.toLocaleString()} 颗恒星（优化版 Shader）`);
     return { group: g, geometry: geo, material: mat };
   }, [stars]);
 
@@ -187,6 +192,7 @@ export const Starfield = () => {
       materialRef.current.uniforms.uTime.value = state.clock.elapsedTime;
     }
     if (groupRef.current) {
+      // 缓慢自转，营造宇宙感
       groupRef.current.rotation.y += delta * 0.008;
     }
   });

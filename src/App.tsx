@@ -10,6 +10,7 @@ import { useStarStore, ECHO_LABELS, type EmotionVector } from './store/starStore
 import type { EchoType } from './store/starStore';
 import { parseHYG } from './utils/parseHYG';
 import { generateStarCatalog } from './utils/starCatalogGenerator';
+import { loadStarsBinary, loadStarsCSV } from './utils/starLoader';
 import { getPublicStars, sendEcho } from './utils/api';
 import * as THREE from 'three';
 import s from './App.module.css';
@@ -41,30 +42,49 @@ function App() {
   const setFocusStarId = useStarStore((state) => state.setFocusStarId);
   const setCameraTargetEmotion = useStarStore((state) => state.setCameraTargetEmotion);
 
-  // 加载星表
+  // 加载星表（P0: 渐进式加载 - 二进制优先，亮星先行，增量写入 store）
   useEffect(() => {
     setLoading(true);
-    fetch('/hygdata_v3.csv')
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.text();
-      })
-      .then((text) => {
-        const firstLine = text.split('\n')[0];
-        if (firstLine.includes('"ra"') || firstLine.includes('"mag"')) {
-          const data = parseHYG(text);
-          setStars(data);
-          console.log(`✨ 成功加载真实星表：${data.length.toLocaleString()} 颗恒星`);
-        } else {
-          throw new Error('CSV 格式无效');
-        }
+    
+    // 增量写入：每批星星就绪时立即更新 store
+    const onStarsReady = (newStars: typeof stars) => {
+      const currentStars = useStarStore.getState().stars;
+      // 合并去重（亮星已写入，暗星追加）
+      const existingIds = new Set(currentStars.map(s => s.id));
+      const uniqueNew = newStars.filter(s => !existingIds.has(s.id));
+      const merged = [...currentStars, ...uniqueNew];
+      useStarStore.getState().setStars(merged);
+    };
+    
+    // 进度回调
+    const onProgress = (p: { phase: string; loaded: number; total: number; percent: number }) => {
+      if (p.phase === 'bright') {
+        console.log(`🌟 亮星已加载：${p.loaded.toLocaleString()} 颗，可交互`);
+        setLoading(false); // 亮星加载完就解除 loading，暗星后台继续
+      }
+    };
+    
+    // 优先尝试二进制加载
+    loadStarsBinary(onProgress, onStarsReady)
+      .then((data) => {
+        // 最终确保所有数据写入
+        setStars(data);
+        console.log(`✨ 二进制星表加载完成：${data.length.toLocaleString()} 颗恒星`);
       })
       .catch((err) => {
-        console.warn('HYG 星表加载失败:', err.message);
-        const data = generateStarCatalog(50000);
-        setStars(data);
-      })
-      .finally(() => setLoading(false));
+        console.warn('二进制星表加载失败，回退到 CSV:', err.message);
+        loadStarsCSV()
+          .then((data) => {
+            setStars(data);
+            setLoading(false);
+          })
+          .catch((csvErr) => {
+            console.warn('CSV 星表加载失败:', csvErr.message);
+            const data = generateStarCatalog(50000);
+            setStars(data);
+            setLoading(false);
+          });
+      });
   }, [setStars, setLoading]);
 
   // 从后端拉取公开星穹数据
@@ -81,6 +101,9 @@ function App() {
                 weight: item.weight,
                 timeFeel: item.time_feel as EmotionVector['timeFeel'],
                 intensity: item.intensity,
+                valence: 5,  // 后端暂不返回 VAD，使用默认值
+                arousal: 5,
+                dominance: 5,
               },
               createdAt: new Date(item.created_at).getTime(),
               echoes: {
