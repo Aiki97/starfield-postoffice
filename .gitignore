@@ -10,8 +10,7 @@ dist/
 star_post.db
 *.db
 
-# HYG 星表原始 CSV（太大，不提交，让用户自己下载）
-public/hygdata_v3.csv
+# HYG 星表原始 CSV 压缩版（保留原始 CSV 用于部署）
 athyg_v3/hyglike_from_athyg_v32.csv.gz
 
 # 演示/比赛材料（太大，不提交到代码仓库）
