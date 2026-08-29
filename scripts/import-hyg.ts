@@ -1,7 +1,7 @@
 /**
  * HYG 星表导入脚本
  *
- * 将 public/hygdata_v3.csv 导入 Supabase star_index 表
+ * 将 server-data/hygdata_v3.csv 导入 Supabase star_index 表
  * 用法：
  *   $env:SUPABASE_URL="https://xxx.supabase.co"
  *   $env:SUPABASE_SERVICE_KEY="eyJ..."
@@ -59,7 +59,7 @@ const BATCH_SIZE = 500;
 async function main() {
   const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 
-  const csvPath = path.resolve(__dirname, '..', 'public', 'hygdata_v3.csv');
+  const csvPath = path.resolve(__dirname, '..', 'server-data', 'hygdata_v3.csv');
   console.log(`📖 读取 CSV: ${csvPath}`);
 
   const csvText = readFileSync(csvPath, 'utf-8');

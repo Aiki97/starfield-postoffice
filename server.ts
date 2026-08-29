@@ -1,163 +1,314 @@
 /**
- * 星穹邮局 · 本地后端服务器
+ * 星穹邮局 · 本地后端服务器（数据层已抽象到 server/db.ts）
  *
- * Express + sql.js（纯 WebAssembly SQLite，零原生依赖）
- * 启动：npm run server
- * 端口：3001
+ * 数据持久化双模式（MYSQL_ENABLED 切换）：
+ * - 默认 sql.js（WASM SQLite，本地开发零依赖）
+ * - MYSQL_ENABLED=true → 微信云托管内置 MySQL 8.0（真正的持久化，支持多实例与自动备份）
+ *
+ * 其他能力：
+ * - POST /api/analyze 支持 DeepSeek 可选升级（DEEPSEEK_API_KEY）
+ * - 安全：CORS 白名单 / 限流 / 垃圾内容检测 / 危机干预 / WS token 鉴权
+ * - 静态托管 dist/（前端）
  */
 
 import express from 'express';
 import cors from 'cors';
-import initSqlJs, { type Database, type Statement } from 'sql.js';
-import { readFileSync, existsSync, writeFileSync } from 'fs';
+import rateLimit from 'express-rate-limit';
+import { readFileSync, existsSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer } from 'http';
+import { WebSocketServer, WebSocket } from 'ws';
+import { createDb, type UnifiedDb } from './server/db';
+import { checkContent } from './server/sensitive';
+import {
+  normalizeTelemetry,
+  encryptContent,
+  decryptContent,
+  shouldEncrypt,
+} from './server/telemetry';
+import { securityHeaders, adminGuard, getSecurityStatus } from './server/security';
+import {
+  analyzeEmotionLocal,
+  buildMatchTargets,
+  pickBestStar,
+  type EmotionResult,
+} from './src/utils/emotionCore';
+import { analyzeWithAI, AI_STATUS } from './server/aiAnalyze';
+import { computeMoodTrend, type EmotionRecord } from './server/emotionalTrend';
+
+// 本地开发：加载 .env（Node ≥20.12 原生支持；生产环境由平台注入环境变量，无 .env 时静默跳过）
+try {
+  process.loadEnvFile();
+} catch {
+  /* 没有 .env 或已通过平台注入，忽略 */
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = path.join(__dirname, 'star_post.db');
 const DIST_PATH = path.join(__dirname, 'dist');
+const PORT = parseInt(process.env.PORT || '3001', 10);
 
 // ============================================================
-// 初始化
+// 配置
+// ============================================================
+
+const DEFAULT_ALLOWED_ORIGINS = [
+  'http://localhost:5173',
+  'http://localhost:4173',
+  'http://localhost:3001',
+  'http://127.0.0.1:5173',
+  'http://127.0.0.1:4173',
+  'http://127.0.0.1:3001',
+  'https://starfield-postoffice-production.up.railway.app',
+  'http://175.24.73.146',
+  'https://gxniuma.cn',
+  /^https:\/\/[\w-]+\.lingguang\.app$/,
+  /^https?:\/\/[\w-]*lingguangcontent\.com$/,
+];
+const EXTRA_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
+  .split(',').map((s) => s.trim()).filter(Boolean);
+const ALLOWED_ORIGINS: (string | RegExp)[] = [...DEFAULT_ALLOWED_ORIGINS, ...EXTRA_ORIGINS];
+
+const isOriginAllowed = (origin: string | undefined): boolean => {
+  if (!origin) return true;
+  return ALLOWED_ORIGINS.some((rule) =>
+    typeof rule === 'string' ? rule === origin : rule.test(origin),
+  );
+};
+
+const WS_TOKEN = process.env.WS_TOKEN || 'starfield-relay';
+
+// ============================================================
+// 内容安全
+// ============================================================
+
+const isSpamContent = (text: string): boolean => {
+  const t = text.trim();
+  if (t.length < 2) return true;
+  const compressed = t.replace(/(.)\1{5,}/g, '$1');
+  if (compressed.length < t.length * 0.6) return true;
+  const urls = t.match(/https?:\/\/\S+/g) || [];
+  const urlChars = urls.join('').length;
+  if (urls.length >= 2 || urlChars > t.length * 0.4) return true;
+  return false;
+};
+
+const CRISIS_KEYWORDS = [
+  '自杀', '不想活', '活不下去', '轻生', '结束生命', '自残', '伤害自己',
+  '割腕', '安眠药', '跳楼', '想死', '活着没意思', '没有活下去', '自我了断', '了结自己',
+];
+
+export const CRISIS_MESSAGE = [
+  '如果你现在感到极度痛苦或有过伤害自己的想法，请一定寻求专业帮助：',
+  '· 全国 24 小时心理援助热线：12356',
+  '· 北京心理危机研究与干预中心：010-82951332',
+  '· 你也可以随时拨打 120 或前往最近的医院急诊。',
+  '你并不孤单，这些感受值得被认真对待。',
+].join('\n');
+
+const detectCrisis = (text: string): boolean =>
+  CRISIS_KEYWORDS.some((w) => text.includes(w));
+
+// ============================================================
+// Express 初始化
 // ============================================================
 
 const app = express();
-app.use(cors());
+app.disable('x-powered-by');
+app.use(securityHeaders);
+app.use(cors({
+  origin: (origin, cb) => {
+    if (isOriginAllowed(origin)) return cb(null, true);
+    console.warn('[cors] 已拦截来源:', origin);
+    return cb(null, false);
+  },
+}));
 app.use(express.json({ limit: '1mb' }));
 
-let db: Database;
-
-// 辅助：执行参数化查询（sql.js 的 prepare/run 不太方便，封装一下）
-const queryAll = <T = Record<string, unknown>>(sql: string, params: unknown[] = []): T[] => {
-  const stmt = db.prepare(sql);
-  if (params.length > 0) stmt.bind(params as any);
-  const rows: T[] = [];
-  while (stmt.step()) {
-    rows.push(stmt.getAsObject() as T);
-  }
-  stmt.free();
-  return rows;
-};
-
-const queryOne = <T = Record<string, unknown>>(sql: string, params: unknown[] = []): T | undefined => {
-  const rows = queryAll<T>(sql, params);
-  return rows.length > 0 ? rows[0] : undefined;
-};
-
-const run = (sql: string, params: unknown[] = []): number => {
-  db.run(sql, params as any);
-  // sql.js 没有 lastInsertRowid，手动获取
-  const row = queryOne<{ id: number }>('SELECT last_insert_rowid() as id');
-  return row?.id ?? 0;
-};
-
-const saveDB = () => {
-  try {
-    const data = db.export();
-    writeFileSync(DB_PATH, Buffer.from(data));
-  } catch (e) {
-    console.error('保存数据库失败:', e);
-  }
-};
+const submitLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: '操作过于频繁，请稍后再试' },
+});
+const echoLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: '回声发送过于频繁，请稍后再试' },
+});
 
 // ============================================================
-// 数据库初始化
+// 数据库（统一接口：sql.js / MySQL）
 // ============================================================
+
+let db: UnifiedDb;
+/** 星表坐标列名（MySQL 的 DEC 是保留字，改用 decl） */
+const starCol = () => (db.isMysql ? 'decl' : '"dec"');
+
+/** 建表 DDL（按方言） */
+const SCHEMA_SQLITE = `
+  CREATE TABLE IF NOT EXISTS star_index (
+    id          INTEGER PRIMARY KEY,
+    ra          REAL NOT NULL,
+    "dec"       REAL NOT NULL,
+    distance    REAL NOT NULL,
+    magnitude   REAL NOT NULL,
+    abs_mag     REAL,
+    bv          REAL,
+    spectrum    TEXT,
+    x           REAL NOT NULL,
+    y           REAL NOT NULL,
+    z           REAL NOT NULL,
+    color_r     REAL NOT NULL DEFAULT 1.0,
+    color_g     REAL NOT NULL DEFAULT 1.0,
+    color_b     REAL NOT NULL DEFAULT 1.0
+  );
+  CREATE INDEX IF NOT EXISTS idx_star_mag ON star_index (magnitude);
+  CREATE INDEX IF NOT EXISTS idx_star_bv ON star_index (bv);
+  CREATE TABLE IF NOT EXISTS emotions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       TEXT NOT NULL,
+    star_id       INTEGER NOT NULL REFERENCES star_index(id),
+    content       TEXT NOT NULL,
+    emotion_type  TEXT NOT NULL,
+    temperature   TEXT NOT NULL,
+    weight        INTEGER NOT NULL,
+    time_feel     TEXT NOT NULL,
+    intensity     INTEGER NOT NULL,
+    valence       INTEGER NOT NULL DEFAULT 5,
+    arousal       INTEGER NOT NULL DEFAULT 5,
+    dominance     INTEGER NOT NULL DEFAULT 5,
+    is_public     INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_emotions_user ON emotions (user_id);
+  CREATE INDEX IF NOT EXISTS idx_emotions_public ON emotions (is_public, created_at DESC);
+  CREATE TABLE IF NOT EXISTS echoes (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    emotion_id    INTEGER NOT NULL REFERENCES emotions(id) ON DELETE CASCADE,
+    user_id       TEXT NOT NULL,
+    echo_type     TEXT NOT NULL,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (emotion_id, user_id, echo_type)
+  );
+  CREATE INDEX IF NOT EXISTS idx_echoes_emotion ON echoes (emotion_id);
+  CREATE TABLE IF NOT EXISTS reports (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    emotion_id    INTEGER NOT NULL REFERENCES emotions(id) ON DELETE CASCADE,
+    user_id       TEXT NOT NULL,
+    reason        TEXT NOT NULL,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (emotion_id, user_id)
+  );
+  CREATE TABLE IF NOT EXISTS telemetry (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    event      TEXT NOT NULL,
+    uid_hash   TEXT NOT NULL,
+    meta       TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_telemetry_event ON telemetry (event);
+`;
+
+const SCHEMA_MYSQL = `
+  CREATE TABLE IF NOT EXISTS star_index (
+    id          INT PRIMARY KEY,
+    ra          DOUBLE NOT NULL,
+    decl        DOUBLE NOT NULL,
+    distance    DOUBLE NOT NULL,
+    magnitude   DOUBLE NOT NULL,
+    abs_mag     DOUBLE,
+    bv          DOUBLE,
+    spectrum    VARCHAR(10),
+    x DOUBLE NOT NULL, y DOUBLE NOT NULL, z DOUBLE NOT NULL,
+    color_r DOUBLE NOT NULL DEFAULT 1.0,
+    color_g DOUBLE NOT NULL DEFAULT 1.0,
+    color_b DOUBLE NOT NULL DEFAULT 1.0,
+    KEY idx_star_mag (magnitude),
+    KEY idx_star_bv (bv)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  CREATE TABLE IF NOT EXISTS emotions (
+    id            BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id       VARCHAR(64) NOT NULL,
+    star_id       INT NOT NULL,
+    content       TEXT NOT NULL,
+    emotion_type  VARCHAR(20) NOT NULL,
+    temperature   VARCHAR(10) NOT NULL,
+    weight        INT NOT NULL,
+    time_feel     VARCHAR(10) NOT NULL,
+    intensity     INT NOT NULL,
+    valence       INT NOT NULL DEFAULT 5,
+    arousal       INT NOT NULL DEFAULT 5,
+    dominance     INT NOT NULL DEFAULT 5,
+    is_public     TINYINT NOT NULL DEFAULT 1,
+    created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_emotions_user (user_id),
+    KEY idx_emotions_public (is_public, created_at)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  CREATE TABLE IF NOT EXISTS echoes (
+    id            BIGINT AUTO_INCREMENT PRIMARY KEY,
+    emotion_id    BIGINT NOT NULL,
+    user_id       VARCHAR(64) NOT NULL,
+    echo_type     VARCHAR(15) NOT NULL,
+    created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_echo (emotion_id, user_id, echo_type)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  CREATE TABLE IF NOT EXISTS reports (
+    id         BIGINT AUTO_INCREMENT PRIMARY KEY,
+    emotion_id BIGINT NOT NULL,
+    user_id    VARCHAR(64) NOT NULL,
+    reason     VARCHAR(50) NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_report (emotion_id, user_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  CREATE TABLE IF NOT EXISTS telemetry (
+    id         BIGINT AUTO_INCREMENT PRIMARY KEY,
+    event      VARCHAR(40) NOT NULL,
+    uid_hash   VARCHAR(64) NOT NULL,
+    meta       TEXT NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_telemetry_event (event)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+`;
 
 const initDB = async () => {
-  const SQL = await initSqlJs();
+  db = createDb();
+  await db.init();
 
-  // 从磁盘加载已有数据库，或创建新的
-  if (existsSync(DB_PATH)) {
-    const buffer = readFileSync(DB_PATH);
-    db = new SQL.Database(buffer);
-    console.log('📂 已加载现有数据库');
-  } else {
-    db = new SQL.Database();
-    console.log('🆕 创建新数据库');
+  await db.execMulti(db.isMysql ? SCHEMA_MYSQL : SCHEMA_SQLITE);
+
+  // sql.js 旧库迁移：补 VAD 列（MySQL schema 新建即含）
+  if (!db.isMysql) {
+    try { await db.execMulti('ALTER TABLE emotions ADD COLUMN valence INTEGER NOT NULL DEFAULT 5'); } catch { /* 已存在 */ }
+    try { await db.execMulti('ALTER TABLE emotions ADD COLUMN arousal INTEGER NOT NULL DEFAULT 5'); } catch { /* 已存在 */ }
+    try { await db.execMulti('ALTER TABLE emotions ADD COLUMN dominance INTEGER NOT NULL DEFAULT 5'); } catch { /* 已存在 */ }
   }
 
-  // 建表
-  db.run('PRAGMA foreign_keys = ON');
-  db.run(`
-    CREATE TABLE IF NOT EXISTS star_index (
-      id          INTEGER PRIMARY KEY,
-      ra          REAL NOT NULL,
-      "dec"       REAL NOT NULL,
-      distance    REAL NOT NULL,
-      magnitude   REAL NOT NULL,
-      abs_mag     REAL,
-      bv          REAL,
-      spectrum    TEXT,
-      x           REAL NOT NULL,
-      y           REAL NOT NULL,
-      z           REAL NOT NULL,
-      color_r     REAL NOT NULL DEFAULT 1.0,
-      color_g     REAL NOT NULL DEFAULT 1.0,
-      color_b     REAL NOT NULL DEFAULT 1.0
-    )
-  `);
-  db.run('CREATE INDEX IF NOT EXISTS idx_star_mag ON star_index (magnitude)');
-  db.run('CREATE INDEX IF NOT EXISTS idx_star_bv ON star_index (bv)');
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS emotions (
-      id            INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id       TEXT NOT NULL,
-      star_id       INTEGER NOT NULL REFERENCES star_index(id),
-      content       TEXT NOT NULL,
-      emotion_type  TEXT NOT NULL,
-      temperature   TEXT NOT NULL,
-      weight        INTEGER NOT NULL,
-      time_feel     TEXT NOT NULL,
-      intensity     INTEGER NOT NULL,
-      valence       INTEGER NOT NULL DEFAULT 5,
-      arousal       INTEGER NOT NULL DEFAULT 5,
-      dominance     INTEGER NOT NULL DEFAULT 5,
-      is_public     INTEGER NOT NULL DEFAULT 1,
-      created_at    TEXT NOT NULL DEFAULT (datetime('now'))
-    )
-  `);
-  db.run('CREATE INDEX IF NOT EXISTS idx_emotions_user ON emotions (user_id)');
-  db.run('CREATE INDEX IF NOT EXISTS idx_emotions_public ON emotions (is_public, created_at DESC)');
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS echoes (
-      id            INTEGER PRIMARY KEY AUTOINCREMENT,
-      emotion_id    INTEGER NOT NULL REFERENCES emotions(id) ON DELETE CASCADE,
-      user_id       TEXT NOT NULL,
-      echo_type     TEXT NOT NULL,
-      created_at    TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE (emotion_id, user_id, echo_type)
-    )
-  `);
-  db.run('CREATE INDEX IF NOT EXISTS idx_echoes_emotion ON echoes (emotion_id)');
-
-  // 迁移：为旧数据库添加 VAD 列（如果不存在）
-  try { db.run('ALTER TABLE emotions ADD COLUMN valence INTEGER NOT NULL DEFAULT 5'); } catch { /* 列已存在 */ }
-  try { db.run('ALTER TABLE emotions ADD COLUMN arousal INTEGER NOT NULL DEFAULT 5'); } catch { /* 列已存在 */ }
-  try { db.run('ALTER TABLE emotions ADD COLUMN dominance INTEGER NOT NULL DEFAULT 5'); } catch { /* 列已存在 */ }
-
-  saveDB();
-
-  // 导入星表
-  const count = queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM star_index');
+  const count = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM star_index');
   if (count && count.cnt > 0) {
     console.log(`📊 星表已加载：${count.cnt.toLocaleString()} 颗恒星`);
   } else {
-    importStarCatalog();
+    await importStarCatalog();
   }
+  db.saveNow();
 };
 
 // ============================================================
-// 星表导入
+// 星表导入（CSV → 批量入库）
 // ============================================================
 
-const importStarCatalog = () => {
-  const csvPath = path.join(__dirname, 'public', 'hygdata_v3.csv');
-  if (!existsSync(csvPath)) {
+const importStarCatalog = async () => {
+  const candidates = [
+    path.join(__dirname, 'server-data', 'hygdata_v3.csv'),
+    path.join(__dirname, 'hygdata_v3.csv'),
+  ];
+  const csvPath = candidates.find((p) => existsSync(p));
+  if (!csvPath) {
     console.warn('⚠️ 未找到 hygdata_v3.csv，星表为空（将使用预置 mock 数据）');
+    console.warn('   搜索路径:', candidates.join(', '));
     return;
   }
 
@@ -165,73 +316,47 @@ const importStarCatalog = () => {
   const csvText = readFileSync(csvPath, 'utf-8');
   const lines = csvText.split('\n');
   const header = lines[0].split(',').map((s) => s.replace(/^"|"$/g, '').trim());
-
   const idxMap: Record<string, number> = {};
   header.forEach((col, i) => { idxMap[col] = i; });
 
-  const insertStmt = db.prepare(
-    `INSERT OR IGNORE INTO star_index (id, ra, "dec", distance, magnitude, abs_mag, bv, spectrum, x, y, z, color_r, color_g, color_b)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  );
-
-  let batchCount = 0;
-  let total = 0;
+  const rows: unknown[][] = [];
   let skipped = 0;
 
-  const runBatch = () => {
-    db.run('BEGIN TRANSACTION');
-    for (let i = 0; i < 500 && batchCount < lines.length; i++) {
-      batchCount++;
-      const lineIdx = batchCount;
-      if (lineIdx >= lines.length) break;
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split(',').map((s) => s.replace(/^"|"$/g, '').trim());
+    if (cols.length < 10) { skipped++; continue; }
 
-      const cols = lines[lineIdx].split(',').map((s) => s.replace(/^"|"$/g, '').trim());
-      if (cols.length < 10) { skipped++; continue; }
+    const mag = parseFloat(cols[idxMap['mag']]);
+    if (isNaN(mag) || mag > 9.0) { skipped++; continue; }
 
-      const mag = parseFloat(cols[idxMap['mag']]);
-      if (isNaN(mag) || mag > 9.0) { skipped++; continue; }
+    const id = parseInt(cols[idxMap['id']]);
+    const x = parseFloat(cols[idxMap['x']]);
+    const y = parseFloat(cols[idxMap['y']]);
+    const z = parseFloat(cols[idxMap['z']]);
+    if (isNaN(id) || isNaN(x) || isNaN(y) || isNaN(z)) { skipped++; continue; }
 
-      const id = parseInt(cols[idxMap['id']]);
-      const x = parseFloat(cols[idxMap['x']]);
-      const y = parseFloat(cols[idxMap['y']]);
-      const z = parseFloat(cols[idxMap['z']]);
-      if (isNaN(id) || isNaN(x) || isNaN(y) || isNaN(z)) { skipped++; continue; }
+    const ra = parseFloat(cols[idxMap['ra']]) || 0;
+    const dec = parseFloat(cols[idxMap['dec']]) || 0;
+    const dist = parseFloat(cols[idxMap['dist']]) || 0;
+    const absMag = parseFloat(cols[idxMap['absmag']]) || 0;
+    const bv = parseFloat(cols[idxMap['ci']]);
+    const spectrum = cols[idxMap['spect']] || '';
+    const [cr, cg, cb] = bvToRGBFallback(isNaN(bv) ? 0.5 : bv);
 
-      const ra = parseFloat(cols[idxMap['ra']]) || 0;
-      const dec = parseFloat(cols[idxMap['dec']]) || 0;
-      const dist = parseFloat(cols[idxMap['dist']]) || 0;
-      const absMag = parseFloat(cols[idxMap['absmag']]) || 0;
-      const bv = parseFloat(cols[idxMap['ci']]);
-      const spectrum = cols[idxMap['spect']] || '';
-      const [cr, cg, cb] = bvToRGB(isNaN(bv) ? 0.5 : bv);
+    rows.push([id, ra, dec, dist, mag, absMag, isNaN(bv) ? 0.5 : bv, spectrum, x, y, z, cr, cg, cb]);
 
-      insertStmt.bind([id, ra, dec, dist, mag, absMag, isNaN(bv) ? 0.5 : bv, spectrum, x, y, z, cr, cg, cb] as any);
-      insertStmt.step();
-      insertStmt.reset();
-      total++;
-    }
-    db.run('COMMIT');
-  };
-
-  for (batchCount = 0; batchCount < lines.length;) {
-    runBatch();
-    if (total % 5000 === 0) {
-      console.log(`  已导入 ${total.toLocaleString()} 颗星...`);
-      saveDB();
+    // 分批入库，控制内存
+    if (rows.length >= 20000) {
+      await db.insertStars(rows.splice(0, rows.length));
+      console.log(`  已导入 ${(i / lines.length * 100).toFixed(0)}%...`);
     }
   }
-
-  insertStmt.free();
-  saveDB();
-
-  console.log(`✅ 星表导入完成：${total.toLocaleString()} 颗恒星，跳过 ${skipped.toLocaleString()} 颗暗星`);
+  if (rows.length > 0) await db.insertStars(rows);
+  db.saveNow();
+  console.log(`✅ 星表导入完成：共 ${lines.length} 行，跳过 ${skipped.toLocaleString()} 颗暗星/无效行`);
 };
 
-// ============================================================
-// B-V → RGB
-// ============================================================
-
-const bvToRGB = (bv: number): [number, number, number] => {
+const bvToRGBFallback = (bv: number): [number, number, number] => {
   let r: number, g: number, b: number;
   if (bv < -0.4) bv = -0.4;
   if (bv > 2.0) bv = 2.0;
@@ -252,239 +377,38 @@ const bvToRGB = (bv: number): [number, number, number] => {
 };
 
 // ============================================================
-// 情绪分析
+// AI 情绪分析（GLM → DeepSeek → 本地规则引擎）
+// 统一入口在 server/aiAnalyze.ts，这里只负责接线与降级
 // ============================================================
-
-interface EmotionResult {
-  type: string;
-  temperature: string;
-  weight: number;
-  timeFeel: string;
-  intensity: number;
-  valence: number;
-  arousal: number;
-  dominance: number;
-}
-
-const analyzeEmotionLocal = (text: string): EmotionResult => {
-  const t = text.toLowerCase();
-
-  // ─── 论文1: 语法敏感评分 ───
-  const intensifiers: Record<string, number> = {
-    '非常': 3.0, '很': 2.0, '特别': 2.5, '极度': 4.0, '太': 3.0,
-    '超级': 3.0, '极其': 4.0, '十分': 2.5, '格外': 2.0, '异常': 3.0,
-    '无比': 4.0, '万分': 4.0, '相当': 2.0, '蛮': 1.5, '挺': 1.5,
-    '好': 1.5, '真': 2.0, '实在': 2.0, '简直': 3.0, '绝对': 2.5,
-    '真的': 2.0, '确实': 2.0, '总是': 1.5, '一直': 1.5,
-  };
-  const diminishers: Record<string, number> = {
-    '有点': 0.4, '稍微': 0.3, '略微': 0.3, '不太': 0.4, '些许': 0.3,
-    '有点点': 0.3, '一点点': 0.2, '些微': 0.3, '不大': 0.4, '不怎么': 0.4,
-    '勉强': 0.5, '还算': 0.6, '差不多': 0.5,
-  };
-  let syntaxMod = 1.0;
-  let negCount = 0;
-  for (const [w, wt] of Object.entries(intensifiers)) { if (t.includes(w)) syntaxMod *= wt; }
-  for (const [w, wt] of Object.entries(diminishers)) { if (t.includes(w)) syntaxMod *= wt; }
-  for (const neg of ['不', '没有', '不是', '别再', '不再', '从未', '绝不', '不要', '别', '没', '无', '未']) {
-    if (t.includes(neg)) negCount++;
-  }
-  if (negCount > 0 && negCount % 2 === 1) syntaxMod *= 0.3;
-  syntaxMod = Math.max(0.2, Math.min(5.0, syntaxMod));
-
-  // ─── 关键词匹配 + 位置加权 ───
-  const typeWords: Record<string, string[]> = {
-    longing: [
-      '想', '念', '怀念', '思念', '记得', '曾经', '那年', '回不去', '眷恋',
-      '回忆', '想念', '忘不了', '舍不得', '从前', '那时候', '好久不见', '惦记',
-      '牵挂', '难忘', '过往', '旧时光', '往事', '留恋', '依依不舍',
-    ],
-    regret: [
-      '遗憾', '后悔', '如果', '当初', '错过', '对不起', '可惜', '没来得及',
-      '悔恨', '懊悔', '不该', '本可以', '要是', '怨自己', '亏欠', '抱歉',
-      '内疚', '自责', '无法挽回', '追悔莫及', '歉意', '愧疚',
-    ],
-    relief: [
-      '放下', '释然', '轻松', '终于', '过去了', '不再', '接受', '自由',
-      '解脱', '释怀', '放手', '算了', '随它去', '看开', '想通', '无所谓',
-      '不再纠结', '豁达', '洒脱', '随缘', '放开', '不管了',
-    ],
-    anxiety: [
-      '焦虑', '担心', '害怕', '压力', '睡不着', '紧张', '迷茫', '未来',
-      '不安', '烦躁', '心慌', '恐惧', '恐慌', '担忧', '不知所措', '崩溃',
-      '受不了', '撑不住', '怎么办', '好累', '喘不过气', '无从下手', '彷徨',
-    ],
-    loneliness: [
-      '孤独', '一个人', '没人', '空虚', '疏离', '寂寞', '安静', '角落',
-      '独自', '孤单', '落寞', '冷清', '无人', '形单影只', '孑然一身',
-      '被遗忘', '不被理解', '格格不入', '独处', '与世隔绝', '冷落',
-    ],
-    hope: [
-      '希望', '期待', '加油', '会好的', '梦想', '明天', '光', '相信',
-      '乐观', '向往', '憧憬', '信心', '美好', '未来可期', '一定可以',
-      '曙光', '新开始', '充满', '盼望', '越来越好', '努力', '坚持',
-    ],
-  };
-
-  const typeScores: Record<string, number> = { longing: 0, regret: 0, relief: 0, anxiety: 0, loneliness: 0, hope: 0 };
-  for (const [k, words] of Object.entries(typeWords)) {
-    let score = 0;
-    for (const w of words) {
-      if (t.includes(w)) {
-        const idx = t.indexOf(w);
-        const posWeight = (idx < 20 || idx > t.length - 20) ? 1.3 : 1.0;
-        score += posWeight * syntaxMod;
-      }
-    }
-    typeScores[k] = score;
-  }
-
-  // ─── 论文3: 词嵌入语义相似度 ───
-  const dimKeywords: Record<string, string[]> = {
-    personal: ['我', '自己', '我们', '他', '她', '你', '他们', '你们', '人家'],
-    temporal_past: ['曾经', '以前', '过去', '小时候', '那年', '回忆', '从前', '当时', '往日', '曾经', '旧'],
-    temporal_future: ['未来', '明天', '以后', '即将', '将来', '总有一天', '前方', '新'],
-    emotional: ['难过', '悲伤', '快乐', '痛苦', '幸福', '孤独', '温暖', '感伤', '感动', '思念'],
-    social: ['朋友', '家人', '同事', '爱人', '同学', '老师', '一起', '陪伴', '帮助'],
-    somatic: ['累', '痛', '冷', '热', '沉重', '轻', '心', '身体', '呼吸', '眼泪', '哭', '笑'],
-    cognitive: ['想', '觉得', '知道', '明白', '理解', '认为', '思考', '反思', '意识到', '决定'],
-    nature: ['雨', '风', '夜', '天', '月', '星', '花', '海', '山', '光', '云', '雪'],
-  };
-
-  const dims = ['personal', 'temporal_past', 'temporal_future', 'emotional', 'social', 'somatic', 'cognitive', 'nature'];
-  const textVector = dims.map((dim) => {
-    const keywords = dimKeywords[dim] || [];
-    const count = keywords.filter((w) => t.includes(w)).length;
-    return Math.min(1.0, count / 5);
-  });
-
-  const prototypes: Record<string, number[]> = {
-    longing:  [0.85, 0.90, 0.30, 0.60, 0.20, 0.10, 0.50, 0.15],
-    regret:   [0.75, 0.85, 0.20, 0.85, 0.15, 0.20, 0.70, 0.10],
-    relief:   [0.60, 0.30, 0.40, 0.30, 0.40, 0.10, 0.60, 0.30],
-    anxiety:  [0.80, 0.60, 0.30, 0.90, 0.10, 0.80, 0.80, 0.10],
-    loneliness:[0.90, 0.20, 0.20, 0.70, 0.05, 0.30, 0.50, 0.10],
-    hope:     [0.60, 0.70, 0.50, 0.40, 0.50, 0.10, 0.40, 0.40],
-  };
-
-  const cosSimilarity = (a: number[], b: number[]): number => {
-    let dot = 0, normA = 0, normB = 0;
-    for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; normA += a[i] * a[i]; normB += b[i] * b[i]; }
-    if (normA === 0 || normB === 0) return 0;
-    return dot / (Math.sqrt(normA) * Math.sqrt(normB));
-  };
-
-  // 融合：关键词 60% + 语义 40%
-  const fusedScores: Record<string, number> = {};
-  for (const type of Object.keys(typeScores)) {
-    const sim = cosSimilarity(textVector, prototypes[type] || []) * 3;
-    fusedScores[type] = typeScores[type] * 0.6 + sim * 0.4;
-  }
-
-  const maxScore = Math.max(...Object.values(fusedScores));
-  let type: string;
-  if (maxScore > 0.1) {
-    type = Object.keys(fusedScores).find((k) => fusedScores[k] === maxScore)!;
-  } else {
-    const types = ['longing', 'regret', 'relief', 'anxiety', 'loneliness', 'hope'];
-    let hash = 0;
-    for (let i = 0; i < text.length; i++) { hash = ((hash << 5) - hash) + text.charCodeAt(i); hash |= 0; }
-    type = types[Math.abs(hash) % types.length];
-  }
-
-  const warmWords = [
-    '爱', '喜欢', '温暖', '开心', '幸福', '感动', '感谢', '美好', '希望', '阳光',
-    '快乐', '感恩', '满足', '喜悦', '甜蜜', '热情', '灿烂', '温馨', '治愈',
-    '笑', '暖', '晴', '花', '春', '晨', '光',
-  ];
-  const coldWords = [
-    '孤独', '难过', '悲伤', '痛苦', '绝望', '寒冷', '黑暗', '失落', '无助', '抑郁',
-    '心碎', '泪', '雨', '冬', '夜', '阴', '暗', '冷', '冰', '灰',
-    '沉重', '窒息', '麻木', '崩溃', '哭', '疼', '伤', '死',
-  ];
-  const warmCount = warmWords.filter((w) => t.includes(w)).length;
-  const coldCount = coldWords.filter((w) => t.includes(w)).length;
-  let temperature = 'neutral';
-  if (warmCount > coldCount) temperature = 'warm';
-  else if (coldCount > warmCount) temperature = 'cold';
-
-  const weight = Math.max(1, Math.min(10, Math.round(3 + coldCount * 0.7 + warmCount * 0.3 + (text.length > 30 ? 1 : 0) + (text.length > 80 ? 1 : 0))));
-
-  let timeFeel = 'present';
-  const pastWords = [
-    '曾经', '以前', '过去', '小时候', '那年', '回忆', '怀念', '记得',
-    '从前', '当时', '往日', '旧', '往事', '往昔',
-  ];
-  const futureWords = [
-    '未来', '希望', '期待', '明天', '以后', '想要', '梦想', '即将',
-    '将来', '会', '总会', '有一天', '总有一天', '不远', '前方',
-  ];
-  const pastCount = pastWords.filter((w) => t.includes(w)).length;
-  const futureCount = futureWords.filter((w) => t.includes(w)).length;
-  if (pastCount > futureCount) timeFeel = 'past';
-  else if (futureCount > pastCount) timeFeel = 'future';
-
-  const totalEmotionWords = maxScore + warmCount + coldCount;
-  const intensity = Math.max(1, Math.min(10, Math.round((4 + totalEmotionWords * 0.8) * syntaxMod)));
-
-  // VAD 连续维度
-  const vadMap: Record<string, { v: number; a: number; d: number }> = {
-    longing: { v: 4.0, a: 3.5, d: 3.0 }, regret: { v: 2.5, a: 4.0, d: 2.0 },
-    relief: { v: 7.0, a: 3.0, d: 6.5 }, anxiety: { v: 2.0, a: 8.0, d: 2.5 },
-    loneliness: { v: 2.0, a: 2.5, d: 2.0 }, hope: { v: 7.5, a: 6.5, d: 6.0 },
-  };
-  const vad = vadMap[type] || { v: 5, a: 5, d: 5 };
-  const intensityFactor = intensity / 5;
-  const valence = Math.max(1, Math.min(10, Math.round(vad.v + (temperature === 'warm' ? 1.5 : temperature === 'cold' ? -1.5 : 0))));
-  const arousal = Math.max(1, Math.min(10, Math.round(vad.a * intensityFactor)));
-  const dominance = Math.max(1, Math.min(10, Math.round(vad.d + (temperature === 'warm' ? 1 : temperature === 'cold' ? -1 : 0))));
-
-  return { type, temperature, weight, timeFeel, intensity, valence, arousal, dominance };
-};
 
 // ============================================================
 // 情绪 → 恒星匹配
 // ============================================================
 
-const typeToBV: Record<string, number> = {
-  longing: 0.55, regret: 0.75, relief: 0.35,
-  anxiety: -0.05, loneliness: 0.95, hope: 0.15,
-};
-const tempToBVBias: Record<string, number> = { warm: -0.15, neutral: 0, cold: 0.25 };
-const timeToDistance: Record<string, number> = { past: 600, present: 200, future: 80 };
-
-const matchStarInDB = (emotion: EmotionResult) => {
-  const targetBV = (typeToBV[emotion.type] || 0.5) + (tempToBVBias[emotion.temperature] || 0);
-  const targetMag = 6.5 - emotion.intensity * 0.55;
-  const targetAbsMag = emotion.weight * 1.2 - 2;
-  const targetDist = timeToDistance[emotion.timeFeel] || 200;
-
-  const stars = queryAll<Record<string, unknown>>(
+const matchStarInDB = async (emotion: EmotionResult) => {
+  const targets = buildMatchTargets(emotion);
+  const stars = await db.queryAll<Record<string, unknown>>(
     `SELECT * FROM star_index WHERE magnitude BETWEEN ? AND ? ORDER BY ABS(magnitude - ?) ASC LIMIT 3000`,
-    [targetMag - 3, targetMag + 3, targetMag]
+    [targets.targetMag - 3, targets.targetMag + 3, targets.targetMag]
   );
 
   if (stars.length === 0) {
-    return queryOne<Record<string, unknown>>('SELECT * FROM star_index ORDER BY RANDOM() LIMIT 1');
+    // 方言：SQLite 用 RANDOM()，MySQL 用 RAND()
+    const randFn = db.isMysql ? 'RAND()' : 'RANDOM()';
+    return db.queryOne<Record<string, unknown>>(`SELECT * FROM star_index ORDER BY ${randFn} LIMIT 1`);
   }
 
-  let bestStar: Record<string, unknown> | null = null;
-  let bestScore = Infinity;
-
-  for (const star of stars) {
-    const bvDiff = Math.abs((star.bv as number || 0.5) - targetBV);
-    const magDiff = Math.abs((star.magnitude as number) - targetMag) / 6;
-    const absMagDiff = Math.abs((star.abs_mag as number || 5) - targetAbsMag) / 12;
-    const distDiff = Math.abs((star.distance as number) - targetDist) / 1000;
-
-    const score = bvDiff * 0.35 + magDiff * 0.25 + absMagDiff * 0.2 + distDiff * 0.2;
-    if (score < bestScore) {
-      bestScore = score;
-      bestStar = star;
-    }
-  }
-
-  return bestStar;
+  const best = pickBestStar(
+    stars.map((s) => ({
+      _raw: s,
+      bv: (s.bv as number) || 0.5,
+      magnitude: s.magnitude as number,
+      absMagnitude: (s.abs_mag as number) || 5,
+      distance: (s.distance as number) || 0,
+    })),
+    targets,
+  );
+  return best ? (best as unknown as { _raw: Record<string, unknown> })._raw : null;
 };
 
 // ============================================================
@@ -492,103 +416,54 @@ const matchStarInDB = (emotion: EmotionResult) => {
 // ============================================================
 
 const PRESET_PUBLIC_STARS = [
-  {
-    id: 'mock-1', content: '凌晨三点，我又想起你了。', emotion_type: 'longing',
-    temperature: 'cold', weight: 7, time_feel: 'past', intensity: 8,
-    valence: 3, arousal: 4, dominance: 2,
-    star_id: 1001, star_name: '夜航星',
-    ra: 84.5, dec: -1.2, distance: 450, magnitude: 3.5,
-    bv: 0.65, spectrum: 'K2', x: 120, y: 80, z: 450,
-    color_r: 1.0, color_g: 0.7, color_b: 0.31,
-    echo_same: 12, echo_understand: 8, echo_better: 3, echo_cheer: 5,
-    created_at: new Date(Date.now() - 86400000 * 3).toISOString(),
-  },
-  {
-    id: 'mock-2', content: '撑过了今天，明天依然会来。', emotion_type: 'hope',
-    temperature: 'warm', weight: 3, time_feel: 'future', intensity: 6,
-    valence: 8, arousal: 7, dominance: 7,
-    star_id: 2002, star_name: '破晓',
-    ra: 120.3, dec: 15.8, distance: 120, magnitude: 2.1,
-    bv: 0.15, spectrum: 'A5', x: -200, y: 50, z: 600,
-    color_r: 1.0, color_g: 0.95, color_b: 0.31,
-    echo_same: 5, echo_understand: 3, echo_better: 18, echo_cheer: 22,
-    created_at: new Date(Date.now() - 86400000 * 5).toISOString(),
-  },
-  {
-    id: 'mock-3', content: '一个人吃饭，一个人走路，一个人看日落。', emotion_type: 'loneliness',
-    temperature: 'cold', weight: 8, time_feel: 'present', intensity: 7,
-    valence: 2, arousal: 2, dominance: 2,
-    star_id: 3003, star_name: '孤岛',
-    ra: 200.1, dec: -30.5, distance: 800, magnitude: 5.2,
-    bv: 0.95, spectrum: 'M2', x: 300, y: -100, z: -200,
-    color_r: 1.0, color_g: 0.4, color_b: 0.16,
-    echo_same: 31, echo_understand: 22, echo_better: 8, echo_cheer: 12,
-    created_at: new Date(Date.now() - 86400000 * 4).toISOString(),
-  },
-  {
-    id: 'mock-4', content: '如果能重来一次，我会把那些话说出口。', emotion_type: 'regret',
-    temperature: 'neutral', weight: 9, time_feel: 'past', intensity: 9,
-    valence: 2, arousal: 5, dominance: 2,
-    star_id: 4004, star_name: '未言之星',
-    ra: 56.7, dec: 24.3, distance: 950, magnitude: 4.1,
-    bv: 0.75, spectrum: 'K5', x: -500, y: 30, z: 300,
-    color_r: 1.0, color_g: 0.56, color_b: 0.31,
-    echo_same: 19, echo_understand: 14, echo_better: 6, echo_cheer: 4,
-    created_at: new Date(Date.now() - 86400000 * 2).toISOString(),
-  },
-  {
-    id: 'mock-5', content: '终于放下了，感觉整个人都轻了。', emotion_type: 'relief',
-    temperature: 'warm', weight: 2, time_feel: 'present', intensity: 5,
-    valence: 7, arousal: 3, dominance: 6,
-    star_id: 5005, star_name: '释怀',
-    ra: 180.0, dec: 45.0, distance: 300, magnitude: 3.8,
-    bv: 0.35, spectrum: 'F5', x: 100, y: 200, z: -400,
-    color_r: 1.0, color_g: 0.89, color_b: 0.31,
-    echo_same: 7, echo_understand: 11, echo_better: 15, echo_cheer: 9,
-    created_at: new Date(Date.now() - 86400000 * 7).toISOString(),
-  },
+  { id: 'mock-1', content: '凌晨三点，我又想起你了。', emotion_type: 'longing', temperature: 'cold', weight: 7, time_feel: 'past', intensity: 8, valence: 3, arousal: 4, dominance: 2, star_id: 1001, ra: 84.5, dec: -1.2, distance: 450, magnitude: 3.5, bv: 0.65, spectrum: 'K2', x: 120, y: 80, z: 450, color_r: 1.0, color_g: 0.7, color_b: 0.31, echo_same: 12, echo_understand: 8, echo_better: 3, echo_cheer: 5, created_at: new Date(Date.now() - 86400000 * 3).toISOString() },
+  { id: 'mock-2', content: '撑过了今天，明天依然会来。', emotion_type: 'hope', temperature: 'warm', weight: 3, time_feel: 'future', intensity: 6, valence: 8, arousal: 7, dominance: 7, star_id: 2002, ra: 120.3, dec: 15.8, distance: 120, magnitude: 2.1, bv: 0.15, spectrum: 'A5', x: -200, y: 50, z: 600, color_r: 1.0, color_g: 0.95, color_b: 0.31, echo_same: 5, echo_understand: 3, echo_better: 18, echo_cheer: 22, created_at: new Date(Date.now() - 86400000 * 5).toISOString() },
+  { id: 'mock-3', content: '一个人吃饭，一个人走路，一个人看日落。', emotion_type: 'loneliness', temperature: 'cold', weight: 8, time_feel: 'present', intensity: 7, valence: 2, arousal: 2, dominance: 2, star_id: 3003, ra: 200.1, dec: -30.5, distance: 800, magnitude: 5.2, bv: 0.95, spectrum: 'M2', x: 300, y: -100, z: -200, color_r: 1.0, color_g: 0.4, color_b: 0.16, echo_same: 31, echo_understand: 22, echo_better: 8, echo_cheer: 12, created_at: new Date(Date.now() - 86400000 * 4).toISOString() },
+  { id: 'mock-4', content: '如果能重来一次，我会把那些话说出口。', emotion_type: 'regret', temperature: 'neutral', weight: 9, time_feel: 'past', intensity: 9, valence: 2, arousal: 5, dominance: 2, star_id: 4004, ra: 56.7, dec: 24.3, distance: 950, magnitude: 4.1, bv: 0.75, spectrum: 'K5', x: -500, y: 30, z: 300, color_r: 1.0, color_g: 0.56, color_b: 0.31, echo_same: 19, echo_understand: 14, echo_better: 6, echo_cheer: 4, created_at: new Date(Date.now() - 86400000 * 2).toISOString() },
+  { id: 'mock-5', content: '终于放下了，感觉整个人都轻了。', emotion_type: 'relief', temperature: 'warm', weight: 2, time_feel: 'present', intensity: 5, valence: 7, arousal: 3, dominance: 6, star_id: 5005, ra: 180.0, dec: 45.0, distance: 300, magnitude: 3.8, bv: 0.35, spectrum: 'F5', x: 100, y: 200, z: -400, color_r: 1.0, color_g: 0.89, color_b: 0.31, echo_same: 7, echo_understand: 11, echo_better: 15, echo_cheer: 9, created_at: new Date(Date.now() - 86400000 * 7).toISOString() },
 ];
 
 // ============================================================
 // API 路由
 // ============================================================
 
-// 0. POST /api/analyze - 情绪分析（论文级增强引擎，复用共享函数）
-app.post('/api/analyze', (req, res) => {
+// 0. POST /api/analyze
+app.post('/api/analyze', async (req, res) => {
   try {
     const { text } = req.body;
     if (!text || typeof text !== 'string' || text.length > 500) {
       return res.status(400).json({ error: '文字长度需在 1-500 字之间' });
     }
-    const result = analyzeEmotionLocal(text);
-    res.json(result);
+    const aiResult = await analyzeWithAI(text);
+    if (aiResult) return res.json(aiResult);
+    res.json(analyzeEmotionLocal(text));
   } catch (e) {
     res.status(500).json({ error: '情绪分析失败' });
   }
 });
 
 // 1. GET /api/public-stars
-app.get('/api/public-stars', (_req, res) => {
+app.get('/api/public-stars', async (_req, res) => {
   try {
-    const stars = queryAll(`
+    const stars = await db.queryAll(`
       SELECT
         e.id, e.content, e.emotion_type, e.temperature, e.weight, e.time_feel, e.intensity,
         e.valence, e.arousal, e.dominance,
         e.star_id, e.created_at,
-        s.ra, s."dec", s.distance, s.magnitude, s.abs_mag, s.bv, s.spectrum,
+        s.ra, s.${starCol()}, s.distance, s.magnitude, s.abs_mag, s.bv, s.spectrum,
         s.x, s.y, s.z, s.color_r, s.color_g, s.color_b,
-        COALESCE(ec.same_cnt, 0)     AS echo_same,
+        COALESCE(ec.same_cnt, 0) AS echo_same,
         COALESCE(ec.understand_cnt, 0) AS echo_understand,
-        COALESCE(ec.better_cnt, 0)   AS echo_better,
-        COALESCE(ec.cheer_cnt, 0)    AS echo_cheer
+        COALESCE(ec.better_cnt, 0) AS echo_better,
+        COALESCE(ec.cheer_cnt, 0) AS echo_cheer
       FROM emotions e
       JOIN star_index s ON e.star_id = s.id
       LEFT JOIN (
         SELECT emotion_id,
-          SUM(CASE WHEN echo_type = 'same' THEN 1 ELSE 0 END)      AS same_cnt,
+          SUM(CASE WHEN echo_type = 'same' THEN 1 ELSE 0 END) AS same_cnt,
           SUM(CASE WHEN echo_type = 'understand' THEN 1 ELSE 0 END) AS understand_cnt,
-          SUM(CASE WHEN echo_type = 'better' THEN 1 ELSE 0 END)    AS better_cnt,
-          SUM(CASE WHEN echo_type = 'cheer' THEN 1 ELSE 0 END)     AS cheer_cnt
+          SUM(CASE WHEN echo_type = 'better' THEN 1 ELSE 0 END) AS better_cnt,
+          SUM(CASE WHEN echo_type = 'cheer' THEN 1 ELSE 0 END) AS cheer_cnt
         FROM echoes GROUP BY emotion_id
       ) ec ON e.id = ec.emotion_id
       WHERE e.is_public = 1
@@ -596,8 +471,12 @@ app.get('/api/public-stars', (_req, res) => {
       LIMIT 50
     `);
 
-    if (stars.length === 0) {
-      return res.json(PRESET_PUBLIC_STARS);
+    if (stars.length === 0) return res.json(PRESET_PUBLIC_STARS);
+    // 解密信件内容（加密存储时）
+    if (shouldEncrypt()) {
+      for (const s of stars) {
+        if (typeof s.content === 'string') s.content = decryptContent(s.content);
+      }
     }
     res.json(stars);
   } catch (e) {
@@ -607,38 +486,55 @@ app.get('/api/public-stars', (_req, res) => {
 });
 
 // 2. POST /api/stars/submit
-app.post('/api/stars/submit', (req, res) => {
+app.post('/api/stars/submit', submitLimiter, async (req, res) => {
   try {
     const { content, userId, isPublic } = req.body;
-    if (!content || !userId) {
-      return res.status(400).json({ error: '缺少 content 或 userId' });
-    }
-    if (content.length > 500) {
+    if (!content || !userId) return res.status(400).json({ error: '缺少 content 或 userId' });
+    if (typeof content !== 'string' || content.length > 500) {
       return res.status(400).json({ error: '内容过长（最多 500 字）' });
     }
-
-    const emotion = analyzeEmotionLocal(content);
-    const star = matchStarInDB(emotion);
-    if (!star) {
-      return res.status(500).json({ error: '星表为空，无法匹配' });
+    if (isSpamContent(content)) {
+      return res.status(400).json({ error: '内容看起来不太像一封心情信，请换一种表达' });
+    }
+    // 敏感词审核（内容安全红线：政治/暴力/色情/广告）
+    const check = checkContent(content);
+    if (!check.ok) {
+      return res.status(400).json({ error: check.message || '内容不符合社区规范' });
     }
 
-    const lastId = run(
+    const emotion = (await analyzeWithAI(content)) ?? analyzeEmotionLocal(content);
+    const crisis = detectCrisis(content);
+    const star = await matchStarInDB(emotion);
+    if (!star) return res.status(500).json({ error: '星表为空，无法匹配' });
+
+    // 隐私强化：内容加密后入库（ENCRYPT_KEY 配置时；危机检测已在加密前完成）
+    const storedContent = shouldEncrypt() ? encryptContent(content) : content;
+
+    const lastId = await db.run(
       `INSERT INTO emotions (user_id, star_id, content, emotion_type, temperature, weight, time_feel, intensity, valence, arousal, dominance, is_public)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [userId, star.id as number, content, emotion.type, emotion.temperature, emotion.weight, emotion.timeFeel, emotion.intensity, emotion.valence, emotion.arousal, emotion.dominance, isPublic === false ? 0 : 1]
+      [userId, star.id as number, storedContent, emotion.type, emotion.temperature, emotion.weight, emotion.timeFeel, emotion.intensity, emotion.valence, emotion.arousal, emotion.dominance, isPublic === false ? 0 : 1]
     );
 
-    saveDB();
+    // 公开信件 → 实时频道广播"新信件流星"
+    if (isPublic !== false) {
+      liveBroadcast?.({
+        type: 'shootingstar',
+        starId: star.id as number,
+        emotion: emotion.type,
+        ts: Date.now(),
+      });
+    }
 
     res.json({
       success: true,
       id: lastId,
       emotion,
+      crisis: crisis ? { triggered: true, message: CRISIS_MESSAGE } : undefined,
       star: {
         id: star.id,
         ra: star.ra,
-        dec: star.dec,
+        dec: db.isMysql ? star.decl : star.dec,
         distance: star.distance,
         magnitude: star.magnitude,
         abs_magnitude: star.abs_mag,
@@ -655,38 +551,41 @@ app.post('/api/stars/submit', (req, res) => {
 });
 
 // 3. GET /api/my/stars
-app.get('/api/my/stars', (req, res) => {
+app.get('/api/my/stars', async (req, res) => {
   try {
     const userId = req.query.userId as string;
-    if (!userId) {
-      return res.status(400).json({ error: '缺少 userId' });
-    }
+    if (!userId) return res.status(400).json({ error: '缺少 userId' });
 
-    const stars = queryAll(`
+    const stars = await db.queryAll(`
       SELECT
         e.id, e.content, e.emotion_type, e.temperature, e.weight, e.time_feel, e.intensity,
         e.valence, e.arousal, e.dominance,
         e.star_id, e.is_public, e.created_at,
-        s.ra, s."dec", s.distance, s.magnitude, s.abs_mag, s.bv, s.spectrum,
+        s.ra, s.${starCol()}, s.distance, s.magnitude, s.abs_mag, s.bv, s.spectrum,
         s.x, s.y, s.z, s.color_r, s.color_g, s.color_b,
-        COALESCE(ec.same_cnt, 0)     AS echo_same,
+        COALESCE(ec.same_cnt, 0) AS echo_same,
         COALESCE(ec.understand_cnt, 0) AS echo_understand,
-        COALESCE(ec.better_cnt, 0)   AS echo_better,
-        COALESCE(ec.cheer_cnt, 0)    AS echo_cheer
+        COALESCE(ec.better_cnt, 0) AS echo_better,
+        COALESCE(ec.cheer_cnt, 0) AS echo_cheer
       FROM emotions e
       JOIN star_index s ON e.star_id = s.id
       LEFT JOIN (
         SELECT emotion_id,
-          SUM(CASE WHEN echo_type = 'same' THEN 1 ELSE 0 END)      AS same_cnt,
+          SUM(CASE WHEN echo_type = 'same' THEN 1 ELSE 0 END) AS same_cnt,
           SUM(CASE WHEN echo_type = 'understand' THEN 1 ELSE 0 END) AS understand_cnt,
-          SUM(CASE WHEN echo_type = 'better' THEN 1 ELSE 0 END)    AS better_cnt,
-          SUM(CASE WHEN echo_type = 'cheer' THEN 1 ELSE 0 END)     AS cheer_cnt
+          SUM(CASE WHEN echo_type = 'better' THEN 1 ELSE 0 END) AS better_cnt,
+          SUM(CASE WHEN echo_type = 'cheer' THEN 1 ELSE 0 END) AS cheer_cnt
         FROM echoes GROUP BY emotion_id
       ) ec ON e.id = ec.emotion_id
       WHERE e.user_id = ?
       ORDER BY e.created_at DESC
     `, [userId]);
 
+    if (shouldEncrypt()) {
+      for (const s of stars) {
+        if (typeof s.content === 'string') s.content = decryptContent(s.content);
+      }
+    }
     res.json(stars);
   } catch (e) {
     console.error('获取我的星图失败:', e);
@@ -694,25 +593,40 @@ app.get('/api/my/stars', (req, res) => {
   }
 });
 
+// 3.5 GET /api/my/trends —— 情绪趋势（低落信号才返回文案；无信号静默，绝不打扰）
+app.get('/api/my/trends', async (req, res) => {
+  try {
+    const userId = req.query.userId as string;
+    if (!userId) return res.status(400).json({ error: '缺少 userId' });
+
+    const rows = await db.queryAll(`
+      SELECT valence, weight, intensity, emotion_type, created_at
+      FROM emotions
+      WHERE user_id = ?
+      ORDER BY created_at DESC
+      LIMIT 10
+    `, [userId]);
+
+    res.json(computeMoodTrend(rows as unknown as EmotionRecord[]));
+  } catch (e) {
+    console.error('获取情绪趋势失败:', e);
+    res.status(500).json({ error: '服务器内部错误' });
+  }
+});
+
 // 4. POST /api/echoes
-app.post('/api/echoes', (req, res) => {
+app.post('/api/echoes', echoLimiter, async (req, res) => {
   try {
     const { emotionId, userId, echoType } = req.body;
-    if (!emotionId || !userId || !echoType) {
-      return res.status(400).json({ error: '缺少必要参数' });
-    }
+    if (!emotionId || !userId || !echoType) return res.status(400).json({ error: '缺少必要参数' });
     if (!['same', 'understand', 'better', 'cheer'].includes(echoType)) {
       return res.status(400).json({ error: '无效的回声类型' });
     }
 
-    const existing = queryOne('SELECT id FROM echoes WHERE emotion_id = ? AND user_id = ? AND echo_type = ?', [emotionId, userId, echoType]);
-    if (existing) {
-      return res.status(409).json({ error: '已发送过该回声' });
-    }
+    const existing = await db.queryOne('SELECT id FROM echoes WHERE emotion_id = ? AND user_id = ? AND echo_type = ?', [emotionId, userId, echoType]);
+    if (existing) return res.status(409).json({ error: '已发送过该回声' });
 
-    run('INSERT INTO echoes (emotion_id, user_id, echo_type) VALUES (?, ?, ?)', [emotionId, userId, echoType]);
-    saveDB();
-
+    await db.run('INSERT INTO echoes (emotion_id, user_id, echo_type) VALUES (?, ?, ?)', [emotionId, userId, echoType]);
     res.status(201).json({ ok: true });
   } catch (e) {
     console.error('发送回声失败:', e);
@@ -720,21 +634,151 @@ app.post('/api/echoes', (req, res) => {
   }
 });
 
+// 4.5 POST /api/reports - 举报公开星穹（内容安全：举报→审核下架链路）
+const reportLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: '举报过于频繁，请稍后再试' },
+});
+app.post('/api/reports', reportLimiter, async (req, res) => {
+  try {
+    const { emotionId, userId, reason } = req.body;
+    if (!emotionId || !userId) return res.status(400).json({ error: '缺少必要参数' });
+    const validReasons = ['spam', 'abuse', 'sensitive', 'other'];
+    const r = validReasons.includes(reason) ? reason : 'other';
+
+    // 目标信件必须存在且公开
+    const target = await db.queryOne('SELECT id FROM emotions WHERE id = ? AND is_public = 1', [emotionId]);
+    if (!target) return res.status(404).json({ error: '未找到目标星穹' });
+
+    const existing = await db.queryOne('SELECT id FROM reports WHERE emotion_id = ? AND user_id = ?', [emotionId, userId]);
+    if (existing) return res.status(409).json({ error: '已举报过该星穹' });
+
+    await db.run('INSERT INTO reports (emotion_id, user_id, reason) VALUES (?, ?, ?)', [emotionId, userId, r]);
+    res.status(201).json({ ok: true });
+  } catch (e) {
+    console.error('举报失败:', e);
+    res.status(500).json({ error: '服务器内部错误' });
+  }
+});
+
+// 4.6 POST /api/telemetry - 匿名行为埋点（只收元数据，不收内容）
+const telemetryLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: '上报过于频繁' },
+});
+app.post('/api/telemetry', telemetryLimiter, async (req, res) => {
+  try {
+    const evt = normalizeTelemetry(req.body);
+    if (!evt) return res.status(400).json({ error: '无效的埋点事件' });
+    await db.run(
+      `INSERT INTO telemetry (event, uid_hash, meta, created_at) VALUES (?, ?, ?, ?)`,
+      [evt.event, evt.uidHash, JSON.stringify(evt.meta), new Date(evt.ts).toISOString()],
+    );
+    res.status(201).json({ ok: true });
+  } catch (e) {
+    console.error('埋点入库失败:', e);
+    res.status(500).json({ error: '服务器内部错误' });
+  }
+});
+
+// 4.7 管理端统计（adminGuard：Bearer token + 失败锁定 + 审计）——"一手数据"看板
+app.get('/api/analytics/summary', adminGuard, async (req, res) => {
+  try {
+    const total = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM telemetry');
+    const events = await db.queryAll<{ event: string; cnt: number }>(
+      'SELECT event, COUNT(*) as cnt FROM telemetry GROUP BY event ORDER BY cnt DESC',
+    );
+    const letters = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM emotions');
+    const echoes = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM echoes');
+    const reports = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM reports');
+    const users = await db.queryOne<{ cnt: number }>('SELECT COUNT(DISTINCT user_id) as cnt FROM emotions');
+
+    // 情绪分布（只统计 type，不涉及内容）
+    const emotionDist = await db.queryAll<{ emotion_type: string; cnt: number }>(
+      'SELECT emotion_type, COUNT(*) as cnt FROM emotions GROUP BY emotion_type ORDER BY cnt DESC',
+    );
+
+    // 埋点元数据聚合：功能使用排行（meta.starName/constellationId 等）
+    const metaRows = await db.queryAll<{ meta: string }>('SELECT meta FROM telemetry WHERE meta != ? LIMIT 5000', ['{}']);
+    const featureUsage: Record<string, number> = {};
+    for (const row of metaRows) {
+      try {
+        const m = JSON.parse(row.meta) as Record<string, string | number>;
+        if (m.starName) featureUsage['star:' + m.starName] = (featureUsage['star:' + m.starName] || 0) + 1;
+        if (m.constellationId) featureUsage['constellation:' + m.constellationId] = (featureUsage['constellation:' + m.constellationId] || 0) + 1;
+        if (m.echoType) featureUsage['echo:' + m.echoType] = (featureUsage['echo:' + m.echoType] || 0) + 1;
+        if (m.emotionType) featureUsage['emotion:' + m.emotionType] = (featureUsage['emotion:' + m.emotionType] || 0) + 1;
+      } catch { /* 忽略坏行 */ }
+    }
+    const topFeatures = Object.entries(featureUsage).sort((a, b) => b[1] - a[1]).slice(0, 20);
+
+    res.json({
+      generatedAt: new Date().toISOString(),
+      overview: {
+        events: total?.cnt ?? 0,
+        letters: letters?.cnt ?? 0,
+        echoes: echoes?.cnt ?? 0,
+        reports: reports?.cnt ?? 0,
+        uniqueUsers: users?.cnt ?? 0,
+      },
+      events,
+      emotionDistribution: emotionDist,
+      topFeatures,
+      note: '本统计仅含行为元数据，不包含任何信件内容；内容已' + (shouldEncrypt() ? 'AES-256-GCM 加密存储' : '明文存储（建议生产配置 ENCRYPT_KEY）'),
+    });
+  } catch (e) {
+    console.error('统计失败:', e);
+    res.status(500).json({ error: '统计失败' });
+  }
+});
+
+// 4.8 管理端导出 CSV
+app.get('/api/analytics/export', adminGuard, async (req, res) => {
+  try {
+    const rows = await db.queryAll<{ event: string; uid_hash: string; meta: string; created_at: string }>(
+      'SELECT event, uid_hash, meta, created_at FROM telemetry ORDER BY id',
+    );
+    const esc = (v: string) => '"' + v.replace(/"/g, '""') + '"';
+    const lines = ['event,uid_hash,meta,created_at'];
+    for (const r of rows) {
+      lines.push([esc(r.event), esc(r.uid_hash), esc(r.meta), esc(r.created_at)].join(','));
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="starfield-telemetry.csv"');
+    res.send('\ufeff' + lines.join('\n')); // BOM 保证 Excel 中文正常
+  } catch (e) {
+    console.error('导出失败:', e);
+    res.status(500).json({ error: '导出失败' });
+  }
+});
+
+// 4.9 安全自查报告（管理员体检：没有安全团队也能自查）
+app.get('/api/security-status', adminGuard, (_req, res) => {
+  res.json(getSecurityStatus());
+});
+
 // 5. GET /api/health
-app.get('/api/health', (_req, res) => {
-  const result = queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM star_index');
-  res.json({ ok: true, stars: result?.cnt ?? 0 });
+app.get('/api/health', async (_req, res) => {
+  try {
+    const result = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM star_index');
+    res.json({ ok: true, stars: result?.cnt ?? 0, db: db.isMysql ? 'mysql' : 'sqlite' });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e) });
+  }
 });
 
 // ============================================================
 // 静态文件服务（前端）
 // ============================================================
 
-// 服务 dist 目录下的静态文件
 if (existsSync(DIST_PATH)) {
   app.use(express.static(DIST_PATH));
-
-  // 所有非 API 请求返回 index.html（SPA 路由）
   app.get('*', (_req, res) => {
     const indexPath = path.join(DIST_PATH, 'index.html');
     if (existsSync(indexPath)) {
@@ -743,25 +787,142 @@ if (existsSync(DIST_PATH)) {
       res.status(404).send('前端构建文件未找到，请先运行 npm run build');
     }
   });
-
   console.log('📦 前端静态文件已启用');
 } else {
   console.warn('⚠️ dist 目录不存在，仅 API 可用');
 }
 
 // ============================================================
+// 实时通道（在线人数 + 新信件流星）
+// 开放 /ws/live，但只接受白名单消息（type=shootingstar），
+// 并做消息大小与频率限制，避免被滥用。
+// ============================================================
+
+/** 实时广播函数（submit 成功后触发"新信件流星"） */
+let liveBroadcast: ((msg: object) => void) | null = null;
+
+const setupLiveRelay = (server: ReturnType<typeof createServer>) => {
+  // noServer + 手动 upgrade 分发：避免与 /ws（投影）WSS 冲突——
+  // 原生 server 模式下，先注册的 WSS 会对不匹配自身 path 的 upgrade 直接返回 400，
+  // 导致 /ws/live 永远连不上（历史根因）。
+  const wssLive = new WebSocketServer({ noServer: true });
+  const clients = new Set<WebSocket>();
+
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url || '/', 'http://localhost');
+    if (url.pathname !== '/ws/live') return;
+    wssLive.handleUpgrade(req, socket, head, (ws) => wssLive.emit('connection', ws, req));
+  });
+
+  const broadcast = (msg: object) => {
+    const raw = JSON.stringify(msg);
+    clients.forEach((c) => {
+      if (c.readyState === WebSocket.OPEN) c.send(raw);
+    });
+  };
+
+  liveBroadcast = (msg) => broadcast(msg);
+
+  wssLive.on('connection', (socket) => {
+    clients.add(socket);
+    broadcast({ type: 'presence', online: clients.size });
+
+    let lastShootAt = 0;
+    socket.on('message', (data) => {
+      // 消息大小限制（只接受极小的心跳或流星事件）
+      if (data.length > 256) return;
+      try {
+        const obj = JSON.parse(data.toString());
+        if (obj.type === 'shootingstar' && Number.isInteger(obj.starId)) {
+          const now = Date.now();
+          if (now - lastShootAt < 1000) return; // 节流：1 条/秒/连接
+          lastShootAt = now;
+          const emotion = typeof obj.emotion === 'string' ? obj.emotion.slice(0, 20) : '';
+          broadcast({ type: 'shootingstar', starId: obj.starId, emotion, ts: now });
+        }
+      } catch {
+        /* 忽略非法/非 JSON 消息 */
+      }
+    });
+    socket.on('close', () => {
+      clients.delete(socket);
+      broadcast({ type: 'presence', online: clients.size });
+    });
+    socket.on('error', () => {
+      clients.delete(socket);
+    });
+  });
+  console.log('📡 实时通道已启动：/ws/live（在线人数 + 流星）');
+};
+
+// ============================================================
+// 投影控制 WebSocket 中继（token 鉴权）
+// ============================================================
+
+const setupProjectionRelay = (server: ReturnType<typeof createServer>) => {
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url || '/', 'http://localhost');
+    if (url.pathname !== '/ws') return;
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+  });
+  wss.on('connection', (socket, req) => {
+    const reqUrl = new URL(req.url || '/', 'http://localhost');
+    if (reqUrl.searchParams.get('token') !== WS_TOKEN) {
+      console.warn('[ws] 已拒绝未授权连接:', req.socket.remoteAddress);
+      socket.close(4001, 'unauthorized');
+      return;
+    }
+    socket.on('message', (data) => {
+      const raw = data.toString();
+      wss.clients.forEach((client) => {
+        if (client !== socket && client.readyState === WebSocket.OPEN) {
+          client.send(raw);
+        }
+      });
+    });
+    socket.on('error', () => { /* 忽略单个连接错误 */ });
+  });
+  console.log('📡 投影控制 WebSocket 已启动：/ws（token 鉴权）');
+  return wss;
+};
+
+// ============================================================
 // 启动
 // ============================================================
 
-const PORT = parseInt(process.env.PORT || '80', 10);
-
 initDB().then(() => {
-  app.listen(PORT, () => {
+  const server = createServer(app);
+  setupProjectionRelay(server);
+  setupLiveRelay(server);
+
+  server.listen(PORT, () => {
     console.log(`✨ 星穹邮局 API 已启动：http://localhost:${PORT}`);
-    console.log(`   GET  /api/public-stars`);
-    console.log(`   POST /api/stars/submit`);
-    console.log(`   GET  /api/my/stars`);
-    console.log(`   POST /api/echoes`);
-    console.log(`   GET  /api/health`);
+    console.log(`   数据模式：${db.isMysql ? 'MySQL (微信云托管持久化)' : 'sql.js (本地文件)'}`);
+    console.log('   GET  /api/public-stars');
+    console.log('   POST /api/stars/submit');
+    console.log('   GET  /api/my/stars');
+    console.log('   POST /api/echoes');
+    console.log('   GET  /api/health');
+    console.log('   WS   /ws?token=*** (投影控制中继)');
+    const aiState = AI_STATUS.glm
+      ? 'GLM 已启用（智谱）'
+      : AI_STATUS.deepseek
+        ? 'DeepSeek 已启用'
+        : '未配置（使用本地规则引擎）';
+    console.log(`   🤖 AI 情绪分析：${aiState}`);
+    console.log('   ' + (shouldEncrypt() ? '🔐 信件内容：AES-256-GCM 加密存储' : '⚠️ 信件内容：明文存储（生产请配置 ENCRYPT_KEY）'));
+    console.log('   ' + (process.env.ADMIN_TOKEN ? '📊 统计看板：/api/analytics/summary（ADMIN_TOKEN 保护）' : '📊 统计看板：未启用（配置 ADMIN_TOKEN 后可用）'));
   });
+
+  const shutdown = () => {
+    try { db.saveNow(); } catch { /* ignore */ }
+    try { db.close(); } catch { /* ignore */ }
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}).catch((e) => {
+  console.error('数据库初始化失败:', e);
+  process.exit(1);
 });

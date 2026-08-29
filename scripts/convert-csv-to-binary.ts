@@ -14,7 +14,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CSV_PATH = path.join(__dirname, '..', 'public', 'hygdata_v3.csv');
+const CSV_PATH = path.join(__dirname, '..', 'server-data', 'hygdata_v3.csv');
 const BIN_PATH = path.join(__dirname, '..', 'public', 'stars.bin');
 const META_PATH = path.join(__dirname, '..', 'public', 'stars_meta.json');
 
@@ -165,4 +165,4 @@ const meta = {
 writeFileSync(META_PATH, JSON.stringify(meta));
 console.log(`✅ 元数据已写入：${META_PATH}`);
 console.log(`   亮星数 (mag<4)：${meta.brightStarCount}`);
-console.log('\n🎉 转换完成！现在可以删除 public/hygdata_v3.csv 或保留作为备份。');
+console.log('\n🎉 转换完成！CSV 保留在 server-data/ 供后端星表导入使用。');

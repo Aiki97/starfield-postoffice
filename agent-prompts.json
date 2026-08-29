@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "prompts": [
+    "npm install -g @lingguang/skill-cli",
+    "cd 星穹邮局",
+    "lingguang init",
+    "lingguang deploy"
+  ]
+}

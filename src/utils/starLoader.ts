@@ -4,16 +4,19 @@
  * 策略：
  * 1. 优先加载 stars.bin（Float32Array 二进制，~4 MB）
  * 2. 先加载亮星（mag < 4），立即通过回调写入 store
- * 3. 暗星异步加载，分批写入 store
+ * 3. 暗星异步分批解析（主线程 requestAnimationFrame），每批回调
  * 4. 降级方案：回退到 CSV 解析
+ * 
+ * 注意：不使用 Web Worker 以避免灵光平台 CDN 跨域限制
+ * 暗星通过 requestAnimationFrame 分批处理，每批 2000 颗，保证 UI 不卡顿
  */
 
 import type { StarData } from './parseHYG';
-import StarLoaderWorker from './starLoader.worker.ts?worker';
+import { xhrFetch } from './fetchWrapper';
 
 const FLOATS_PER_STAR = 12;
 const BRIGHT_STAR_MAG_THRESHOLD = 4.0;
-const DIM_BATCH_SIZE = 5000; // 每批加载暗星数量
+const DIM_BATCH_SIZE = 2000; // 每批解析暗星数量（requestAnimationFrame 批次）
 
 export interface LoadProgress {
   phase: 'loading' | 'bright' | 'dim' | 'complete';
@@ -33,12 +36,12 @@ export const loadStarsBinary = async (
   onProgress?: ProgressCallback,
   onStars?: StarsCallback,
 ): Promise<StarData[]> => {
-  const binUrl = '/stars.bin';
+  const binUrl = new URL('../assets/stars.bin', import.meta.url).href;
   
   onProgress?.({ phase: 'loading', loaded: 0, total: 0, percent: 0 });
   
   // 1. 下载二进制文件
-  const response = await fetch(binUrl);
+  const response = await xhrFetch(binUrl);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   
   const arrayBuffer = await response.arrayBuffer();
@@ -60,11 +63,10 @@ export const loadStarsBinary = async (
     }
   }
   
-  console.log(`🌟 亮星: ${brightIndices.length}, 暗星: ${dimIndices.length}`);
   
   const allStars: StarData[] = [];
   
-  // 3. 解析亮星（主线程，数量少不会卡）
+  // 3. 解析一颗星
   const parseStar = (idx: number): StarData => {
     const offset = idx * FLOATS_PER_STAR;
     return {
@@ -81,6 +83,7 @@ export const loadStarsBinary = async (
     };
   };
   
+  // 4. 解析亮星（主线程同步，数量少不会卡）
   for (const idx of brightIndices) {
     allStars.push(parseStar(idx));
   }
@@ -95,33 +98,25 @@ export const loadStarsBinary = async (
     percent: Math.round((brightIndices.length / totalStars) * 100) 
   });
   
-  // 4. 使用 Web Worker 分批解析暗星，每批回调
-  const worker = new StarLoaderWorker();
-  
+  // 5. 使用 requestAnimationFrame 分批解析暗星，避免阻塞 UI
   return new Promise((resolve) => {
     let dimLoaded = 0;
+    let dimCursor = 0; // 当前已处理的暗星索引位置
     
-    worker.onmessage = (e: MessageEvent<{ stars: any[]; start: number; count: number }>) => {
-      const { stars } = e.data;
+    const processBatch = () => {
+      const batchEnd = Math.min(dimCursor + DIM_BATCH_SIZE, dimIndices.length);
       const batchStars: StarData[] = [];
-      for (const s of stars) {
-        const star: StarData = {
-          position: s.position,
-          color: s.color,
-          magnitude: s.magnitude,
-          bv: s.bv,
-          id: s.id,
-          ra: s.ra,
-          dec: s.dec,
-          distance: s.distance,
-          absMagnitude: 0,
-          spectrum: '',
-        };
+      
+      // 解析当前批次
+      for (let i = dimCursor; i < batchEnd; i++) {
+        const star = parseStar(dimIndices[i]);
         allStars.push(star);
         batchStars.push(star);
       }
       
-      dimLoaded += stars.length;
+      dimLoaded += (batchEnd - dimCursor);
+      dimCursor = batchEnd;
+      
       const totalLoaded = brightIndices.length + dimLoaded;
       
       // 每批暗星回调
@@ -135,19 +130,15 @@ export const loadStarsBinary = async (
       });
       
       if (dimLoaded >= dimIndices.length) {
-        worker.terminate();
-        console.log(`✨ 星表加载完成：${allStars.length.toLocaleString()} 颗恒星`);
         resolve(allStars);
+      } else {
+        // 下一帧继续解析下一批
+        requestAnimationFrame(processBatch);
       }
     };
     
-    // 发送暗星数据批次
-    const dimBatchCount = Math.ceil(dimIndices.length / DIM_BATCH_SIZE);
-    for (let b = 0; b < dimBatchCount; b++) {
-      const start = dimIndices[b * DIM_BATCH_SIZE];
-      const end = Math.min(start + DIM_BATCH_SIZE, dimIndices.length);
-      worker.postMessage({ buffer: arrayBuffer, start, end });
-    }
+    // 开始分批解析暗星
+    requestAnimationFrame(processBatch);
   });
 };
 
@@ -159,7 +150,7 @@ export const loadStarsCSV = async (
 ): Promise<StarData[]> => {
   const { parseHYG } = await import('./parseHYG');
   
-  const response = await fetch('/hygdata_v3.csv');
+  const response = await xhrFetch('./hygdata_v3.csv');
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   
   const text = await response.text();
@@ -170,6 +161,5 @@ export const loadStarsCSV = async (
   
   onProgress?.({ phase: 'complete', loaded: stars.length, total: stars.length, percent: 100 });
   
-  console.log(`✨ CSV 星表加载完成：${stars.length.toLocaleString()} 颗恒星`);
   return stars;
 };

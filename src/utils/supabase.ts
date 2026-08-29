@@ -25,7 +25,6 @@ const getSupabase = (): SupabaseClient | null => {
   const key = import.meta.env.VITE_SUPABASE_ANON_KEY;
   
   if (!url || !key) {
-    console.log('📡 Supabase 未配置，使用本地存储');
     return null;
   }
   
@@ -56,10 +55,8 @@ export const signInAnonymously = async (): Promise<string> => {
     if (error) throw error;
     
     currentUser = data.user;
-    console.log('🔐 Supabase 匿名登录成功:', data.user?.id);
     return data.user?.id || getLocalUserId();
   } catch (e) {
-    console.warn('Supabase 匿名登录失败，使用本地存储:', e);
     return getLocalUserId();
   }
 };
@@ -97,7 +94,6 @@ export const syncUserData = async (table: string, data: Record<string, unknown>)
     if (error) throw error;
     return true;
   } catch (e) {
-    console.warn('Supabase 数据同步失败:', e);
     return false;
   }
 };
@@ -119,7 +115,6 @@ export const fetchUserData = async (table: string, userId: string): Promise<any[
     if (error) throw error;
     return data;
   } catch (e) {
-    console.warn('Supabase 数据拉取失败:', e);
     return null;
   }
 };

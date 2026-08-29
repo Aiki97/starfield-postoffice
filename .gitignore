@@ -25,6 +25,21 @@ DEMO_POST.md
 POST_CONTENT.md
 tsconfig.tsbuildinfo
 
+# 构建产物与部署包
+assets/
+*.zip
+starfield-deploy.zip
+星穹邮局-部署包.zip
+starfield-postoffice-lingguang-submit.zip
+starfield-postoffice-*
+
+# 早期副本目录（与根目录同源的旧拷贝，保留在本地但不应提交）
+starfield-postoffice-analysis/
+starfield-postoffice-product-report/
+.trae-html-share-packages/
+.uploads/
+
 # 临时文件
 *.tmp
 *.bak
+*.tsbuildinfo

@@ -55,6 +55,7 @@ const vertexShader = /* glsl */ `
 
 const fragmentShader = /* glsl */ `
   uniform sampler2D uTexture;
+  uniform float uBoost;
 
   varying float vBrightness;
   varying vec3 vColor;
@@ -63,8 +64,9 @@ const fragmentShader = /* glsl */ `
     vec4 texColor = texture(uTexture, gl_PointCoord);
     if (texColor.a < 0.03) discard;
 
-    float alpha = texColor.a * vBrightness;
-    vec3 finalColor = vColor * vBrightness * 1.1;
+    // uBoost：投影高亮模式下的整体提亮
+    float alpha = min(1.0, texColor.a * vBrightness * uBoost);
+    vec3 finalColor = vColor * vBrightness * 1.1 * uBoost;
     gl_FragColor = vec4(finalColor, alpha);
   }
 `;
@@ -325,7 +327,7 @@ function generateBackgroundStars() {
 // 主组件
 // ============================================================
 
-export const GalaxySpiral = () => {
+export const GalaxySpiral = ({ boost = 1 }: { boost?: number }) => {
   const groupRef = useRef<Group>(null);
   const spiralMatRef = useRef<ShaderMaterial | null>(null);
   const nebulaMatRef = useRef<ShaderMaterial | null>(null);
@@ -347,6 +349,7 @@ export const GalaxySpiral = () => {
         uTime: { value: 0 },
         uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
         uTexture: { value: createGlowTexture() },
+        uBoost: { value: boost },
       },
       vertexColors: true,
       transparent: true,
@@ -354,9 +357,8 @@ export const GalaxySpiral = () => {
       blending: AdditiveBlending,
     });
 
-    console.log(`🌌 GalaxySpiral: ${SPIRAL_PARTICLES.toLocaleString()} 旋臂粒子`);
     return new Points(geo, mat);
-  }, []);
+  }, [boost]);
 
   // 星云粒子
   const nebulaPoints = useMemo(() => {
@@ -378,6 +380,7 @@ export const GalaxySpiral = () => {
         uTime: { value: 0 },
         uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
         uTexture: { value: createGlowTexture() },
+        uBoost: { value: Math.max(1, boost * 0.7) },
       },
       vertexColors: true,
       transparent: true,
@@ -385,9 +388,8 @@ export const GalaxySpiral = () => {
       blending: AdditiveBlending,
     });
 
-    console.log(`🌫  GalaxySpiral: ${NEBULA_PARTICLES.toLocaleString()} 星云粒子`);
     return new Points(geo, mat);
-  }, []);
+  }, [boost]);
 
   // 背景星
   const bgStars = useMemo(() => {
@@ -409,6 +411,7 @@ export const GalaxySpiral = () => {
         uTime: { value: 0 },
         uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
         uTexture: { value: createGlowTexture() },
+        uBoost: { value: boost },
       },
       vertexColors: true,
       transparent: true,
@@ -416,9 +419,8 @@ export const GalaxySpiral = () => {
       blending: AdditiveBlending,
     });
 
-    console.log(`⭐ GalaxySpiral: ${BG_STARS.toLocaleString()} 背景星`);
     return new Points(geo, mat);
-  }, []);
+  }, [boost]);
 
   // 核心光晕 Sprite
   const coreSprite = useMemo(() => {
@@ -427,7 +429,7 @@ export const GalaxySpiral = () => {
       map: tex,
       blending: AdditiveBlending,
       transparent: true,
-      opacity: 0.9,
+      opacity: Math.min(1, 0.9 * boost),
       depthWrite: false,
       color: new Color(1, 0.95, 0.7),
     });
@@ -435,7 +437,7 @@ export const GalaxySpiral = () => {
     sprite.scale.set(500, 500, 1);
     sprite.position.set(0, 0, 0);
     return sprite;
-  }, []);
+  }, [boost]);
 
   // 动画：缓慢自转 + 更新 shader 时间
   useFrame((state, delta) => {

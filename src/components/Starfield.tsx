@@ -1,5 +1,6 @@
 import { useMemo, useCallback, useRef } from 'react';
-import { useFrame, useThree, ThreeEvent } from '@react-three/fiber';
+import { useFrame, useThree } from '@react-three/fiber';
+import type { ThreeEvent } from '@react-three/fiber';
 import { useStarStore } from '../store/starStore';
 import type { StarData } from '../utils/parseHYG';
 import {
@@ -46,6 +47,7 @@ const starVertexShader = /* glsl */ `
 
 const starFragmentShader = /* glsl */ `
   uniform sampler2D uTexture;
+  uniform float uBoost;
 
   varying float vBrightness;
   varying vec3 vColor;
@@ -54,8 +56,9 @@ const starFragmentShader = /* glsl */ `
     vec4 texColor = texture(uTexture, gl_PointCoord);
     if (texColor.a < 0.05) discard;
 
-    float alpha = texColor.a * vBrightness;
-    vec3 finalColor = vColor * vBrightness * 1.2;
+    // uBoost：投影高亮模式下的整体提亮（同时放大光晕与颜色亮度）
+    float alpha = min(1.0, texColor.a * vBrightness * uBoost);
+    vec3 finalColor = vColor * vBrightness * 1.2 * uBoost;
     gl_FragColor = vec4(finalColor, alpha);
   }
 `;
@@ -120,17 +123,20 @@ const createCircleTexture = (): CanvasTexture => {
 // 星空主组件（性能优化版）
 // ============================================================
 
-export const Starfield = () => {
+export const Starfield = ({ boost = 1 }: { boost?: number }) => {
   const stars = useStarStore((state) => state.stars);
   const selectedStar = useStarStore((state) => state.selectedStar);
   const setSelectedStar = useStarStore((state) => state.setSelectedStar);
   const groupRef = useRef<Group | null>(null);
   const materialRef = useRef<ShaderMaterial | null>(null);
 
-  // 构建 geometry + shader material（仅依赖 stars 变化）
+  // 构建 geometry + shader material（仅依赖 stars / boost 变化）
   const { group, geometry, material } = useMemo(() => {
     const g = new Group();
     if (stars.length === 0) return { group: g, geometry: null, material: null };
+
+    // 投影高亮：放大粒子尺寸（适度，避免糊成一片）
+    const sizeScale = 1 + (boost - 1) * 0.6;
 
     const count = stars.length;
     const pos = new Float32Array(count * 3);
@@ -148,7 +154,7 @@ export const Starfield = () => {
       col[i * 3 + 2] = star.color[2];
 
       // 大小：视星等越小（越亮）→ 粒子越大
-      sizes[i] = Math.max(1.5, (7.0 - star.magnitude) * 1.8);
+      sizes[i] = Math.max(1.5, (7.0 - star.magnitude) * 1.8) * sizeScale;
       // 亮度：亮星更亮，暗星更暗
       brightnessArr[i] = Math.max(0.15, Math.min(1.0, (5.5 - star.magnitude) / 5.5));
       // 随机相位（控制脉动节奏）
@@ -171,6 +177,7 @@ export const Starfield = () => {
         uTime: { value: 0 },
         uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
         uTexture: { value: tex },
+        uBoost: { value: boost },
       },
       vertexColors: true,
       transparent: true,
@@ -183,11 +190,10 @@ export const Starfield = () => {
     points.renderOrder = 0;
     g.add(points);
 
-    console.log(`🌟 Starfield: 渲染 ${count.toLocaleString()} 颗恒星（优化版 Shader）`);
     materialRef.current = mat;
     groupRef.current = g;
     return { group: g, geometry: geo, material: mat };
-  }, [stars]);
+  }, [stars, boost]);
 
   // 动画帧：更新时间 uniform（不再自转，相机轨道控制已提供旋转体验）
   useFrame((state) => {

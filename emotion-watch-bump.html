@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>情绪守恒 · 手机碰一碰 概念演示</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #05060f; font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; color: #e8ecff; }
+  #universe { position: fixed; inset: 0; z-index: 0; }
+  #app { position: fixed; inset: 0; z-index: 1; display: flex; flex-direction: column; align-items: center; padding: 6vh 5vw 5vh; }
+
+  /* 顶部标题 + 连接状态 */
+  #header { text-align: center; pointer-events: none; }
+  #header h1 { font-size: 4.4vh; letter-spacing: .35em; font-weight: 600; color: #cfd8ff; text-shadow: 0 0 18px rgba(96,84,241,.6); }
+  #header p { margin-top: 1vh; font-size: 2vh; letter-spacing: .2em; color: #8b8fb8; }
+  #conn { margin-top: 1.6vh; display: inline-flex; align-items: center; gap: 1vh; font-size: 1.8vh; letter-spacing: .1em; color: #8b8fb8; pointer-events: auto; border: 1px solid rgba(255,255,255,.14); padding: .6vh 1.8vh; border-radius: 999px; background: rgba(10,12,28,.6); }
+  #conn .dot { width: 1.6vh; height: 1.6vh; border-radius: 50%; background: #ff5c5c; box-shadow: 0 0 8px rgba(255,92,92,.8); }
+  #conn.on .dot { background: #4ade80; box-shadow: 0 0 8px rgba(74,222,128,.8); }
+  #conn.ready .dot { background: #a9aeff; box-shadow: 0 0 8px rgba(169,174,255,.8); }
+
+  /* 角色选择 */
+  #role { margin-top: 3.5vh; display: flex; gap: 2vh; }
+  .role-btn { width: 22vh; padding: 2vh 0; border-radius: 2vh; border: 1px solid rgba(255,255,255,.18); background: rgba(20,22,44,.7); color: #c3c8ee; font-size: 2vh; letter-spacing: .15em; text-align: center; cursor: pointer; transition: all .15s; }
+  .role-btn small { display: block; margin-top: .6vh; font-size: 1.5vh; color: #8b8fb8; letter-spacing: .1em; }
+  .role-btn.active { background: rgba(96,84,241,.5); border-color: #a9aeff; color: #fff; box-shadow: 0 0 12px rgba(96,84,241,.7); }
+  .role-btn.active small { color: #d9dcff; }
+
+  /* 情绪选择 */
+  #emotion { margin-top: 3vh; width: 100%; max-width: 46vh; text-align: center; }
+  #emotion .label { font-size: 1.8vh; color: #8b8fb8; letter-spacing: .2em; margin-bottom: 1.2vh; }
+  #emotion .grid { display: flex; flex-wrap: wrap; gap: 1.2vh; justify-content: center; }
+  .em-btn { padding: 1.2vh 2.6vh; border-radius: 999px; border: 1px solid rgba(255,255,255,.18); background: rgba(20,22,44,.7); color: #c3c8ee; font-size: 1.9vh; letter-spacing: .12em; cursor: pointer; transition: all .15s; }
+  .em-btn.active { background: rgba(96,84,241,.5); border-color: #a9aeff; color: #fff; box-shadow: 0 0 10px rgba(96,84,241,.7); }
+
+  /* 状态 */
+  #status { margin-top: 3vh; min-height: 4.4vh; text-align: center; font-size: 2vh; letter-spacing: .15em; color: #cfd8ff; }
+  #status .sim { color: #a9aeff; font-weight: 600; }
+  #status .warn { color: #ffb6a0; }
+
+  /* 大碰一碰按钮 */
+  #bumpWrap { flex: 1; display: flex; align-items: center; justify-content: center; width: 100%; }
+  #bump { width: 38vh; height: 38vh; border-radius: 50%; border: 1vh solid rgba(169,174,255,.5); background: radial-gradient(circle at 32% 28%, rgba(96,84,241,.9), rgba(40,34,120,.9)); color: #fff; font-size: 4.6vh; letter-spacing: .3em; font-weight: 600; cursor: pointer; box-shadow: 0 0 0 1.5vh rgba(0,0,0,.25), 0 0 40px rgba(96,84,241,.5), inset 0 0 20px rgba(0,0,0,.4); transition: transform .1s; user-select: none; }
+  #bump:active { transform: scale(.94); }
+  #bump.sent { border-color: #4ade80; background: radial-gradient(circle at 32% 28%, rgba(74,222,128,.85), rgba(20,120,70,.9)); box-shadow: 0 0 0 1.5vh rgba(0,0,0,.25), 0 0 40px rgba(74,222,128,.5), inset 0 0 20px rgba(0,0,0,.4); }
+  #bumpDone { font-size: 1.8vh; color: #8b8fb8; letter-spacing: .15em; margin-top: 1.6vh; text-align: center; }
+
+  /* 底部提示 */
+  #foot { width: 100%; text-align: center; font-size: 1.7vh; color: #6a6f94; letter-spacing: .1em; line-height: 1.8; }
+
+  /* 星穹浮现覆盖层 */
+  #reveal { position: fixed; inset: 0; z-index: 10; display: none; }
+  #reveal canvas { width: 100%; height: 100%; display: block; }
+  #reveal .text { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; pointer-events: none; }
+  #reveal .text .big { font-size: 6vh; letter-spacing: .4em; font-weight: 600; color: #fff; text-shadow: 0 0 30px rgba(169,174,255,.9); opacity: 0; animation: fadeIn 1.2s ease .6s forwards; }
+  #reveal .text .small { margin-top: 2vh; font-size: 2.4vh; letter-spacing: .25em; color: #cfd8ff; opacity: 0; animation: fadeIn 1.2s ease 1s forwards; }
+  #reveal .text .simline { margin-top: 1.4vh; font-size: 2vh; color: #a9aeff; letter-spacing: .15em; opacity: 0; animation: fadeIn 1.2s ease 1.4s forwards; }
+  #reveal .reset { position: absolute; bottom: 8vh; left: 0; right: 0; text-align: center; opacity: 0; animation: fadeIn 1s ease 1.8s forwards; }
+  #reveal .reset button { padding: 1.6vh 5vh; border-radius: 999px; border: 1px solid rgba(169,174,255,.6); background: rgba(96,84,241,.2); color: #fff; font-size: 2.2vh; letter-spacing: .2em; cursor: pointer; }
+  @keyframes fadeIn { to { opacity: 1; } }
+</style>
+</head>
+<body>
+  <canvas id="universe"></canvas>
+
+  <div id="app">
+    <div id="header">
+      <h1>情 绪 守 恒</h1>
+      <p>两 台 手 机 碰 一 碰 · 星 穹 浮 现</p>
+      <div id="conn"><span class="dot"></span><span id="connText">未连接</span></div>
+    </div>
+
+    <div id="role">
+      <div class="role-btn" data-role="A">佩戴者 · 甲<small>手机一</small></div>
+      <div class="role-btn" data-role="B">佩戴者 · 乙<small>手机二</small></div>
+    </div>
+
+    <div id="emotion">
+      <div class="label">此刻的情绪</div>
+      <div class="grid" id="emGrid"></div>
+    </div>
+
+    <div id="status">选择佩戴者身份与情绪</div>
+
+    <div id="bumpWrap">
+      <button id="bump">碰 一 碰</button>
+    </div>
+    <div id="bumpDone"></div>
+
+    <div id="foot">两台手机连同一 Wi-Fi，打开本页 · 各自选身份与情绪<br/>然后让两台手机轻轻碰一下（各自点一下「碰一碰」）</div>
+  </div>
+
+  <div id="reveal">
+    <canvas id="revealCanvas"></canvas>
+    <div class="text">
+      <div class="big">星 穹 浮 现</div>
+      <div class="simline" id="revealSim"></div>
+      <div class="small">情绪同频 · 共享同一片宇宙</div>
+    </div>
+    <div class="reset"><button id="resetBtn">返回</button></div>
+  </div>
+
+<script>
+(function(){
+  // ============ 常量 ============
+  const EMOTIONS = ['静谧','思念','灵感','释然','孤独'];
+  const sim = {
+    静谧:{静谧:1,思念:.45,灵感:.5,释然:.6,孤独:.4},
+    思念:{静谧:.45,思念:1,灵感:.4,释然:.5,孤独:.6},
+    灵感:{静谧:.5,思念:.4,灵感:1,释然:.55,孤独:.35},
+    释然:{静谧:.6,思念:.5,灵感:.55,释然:1,孤独:.45},
+    孤独:{静谧:.4,思念:.6,灵感:.35,释然:.45,孤独:1}
+  };
+  let threshold = 0.8;
+
+  // ============ 状态 ============
+  let myRole = null;          // 'A' | 'B'
+  let myEmotion = null;
+  let sentBump = false;       // 本方是否已碰一碰
+  let partnerBump = null;     // 对方发来的 {role, emotion}
+  let revealActive = false;
+
+  // ============ DOM ============
+  const $ = id => document.getElementById(id);
+  const conn=$('conn'), connText=$('connText');
+  const statusEl=$('status');
+  const bumpBtn=$('bump');
+  const bumpDone=$('bumpDone');
+
+  // ============ 环境宇宙（背景星点） ============
+  const uni=$('universe'), uctx=uni.getContext('2d');
+  let uW,uH,ambient=[];
+  function resizeUniverse(){
+    uW=innerWidth; uH=innerHeight; uni.width=uW; uni.height=uH;
+    ambient=[]; const n=Math.floor(uW*uH/9000);
+    for(let i=0;i<n;i++) ambient.push({x:Math.random()*uW,y:Math.random()*uH,r:Math.random()*1.4+.3,ph:Math.random()*6.28,sp:.0006+Math.random()*.001});
+  }
+  function drawUniverse(hy){
+    uctx.clearRect(0,0,uW,uH);
+    for(const s of ambient){
+      const tw=.5+.5*Math.sin(performance.now()*s.sp*1000+s.ph);
+      const a=(0.15+.55*tw)*hy;
+      if(a<=0) continue;
+      uctx.beginPath(); uctx.arc(s.x,s.y,s.r,0,Math.PI*2);
+      uctx.fillStyle='rgba(214,222,255,'+a+')'; uctx.fill();
+    }
+  }
+  resizeUniverse(); addEventListener('resize', resizeUniverse);
+
+  // ============ 情绪选择 ============
+  const emGrid=$('emGrid');
+  EMOTIONS.forEach(e=>{
+    const b=document.createElement('button');
+    b.className='em-btn'; b.textContent=e;
+    b.onclick=()=>{ myEmotion=e; document.querySelectorAll('.em-btn').forEach(x=>x.classList.remove('active')); b.classList.add('active'); renderStatus(); };
+    emGrid.appendChild(b);
+  });
+
+  // ============ 角色选择 ============
+  document.querySelectorAll('.role-btn').forEach(btn=>{
+    btn.onclick=()=>{
+      myRole=btn.dataset.role;
+      document.querySelectorAll('.role-btn').forEach(x=>x.classList.remove('active'));
+      btn.classList.add('active');
+      renderStatus();
+    };
+  });
+
+  function renderStatus(){
+    if(revealActive) return;
+    if(!myRole){ statusEl.textContent='选择佩戴者身份…'; return; }
+    if(!myEmotion){ statusEl.textContent='选择此刻的情绪…'; return; }
+    if(sentBump && partnerBump){ statusEl.textContent='星穹浮现！'; return; }
+    if(sentBump){ statusEl.textContent='已碰一碰 · 等待对方…'; return; }
+    statusEl.textContent='准备好 · 点击「碰一碰」';
+  }
+
+  // ============ WebSocket ============
+  const proto = location.protocol==='https:'?'wss://':'ws://';
+  const wsToken = new URLSearchParams(location.search).get('token') || 'starfield-relay';
+  const wsUrl = proto + location.host + '/ws?token=' + encodeURIComponent(wsToken);
+  let ws=null;
+
+  function connect(){
+    ws=new WebSocket(wsUrl);
+    ws.onopen=()=>{ conn.classList.add('on'); conn.classList.remove('ready'); connText.textContent='已连接 · 等待碰一碰'; };
+    ws.onclose=()=>{ conn.classList.remove('on','ready'); connText.textContent='未连接 · 重连中…'; setTimeout(connect,1500); };
+    ws.onerror=()=>{ try{ws.close();}catch(e){} };
+    ws.onmessage=(ev)=>{
+      let msg; try{ msg=JSON.parse(ev.data); }catch(e){ return; }
+      if(msg.type==='bump' && msg.role && msg.role!==myRole){
+        partnerBump={role:msg.role,emotion:msg.emotion};
+        renderStatus();
+        if(sentBump) onPairComplete();
+      } else if(msg.type==='bump' && msg.role===myRole){
+        // 对方也选了相同身份
+        bumpDone.innerHTML='<span class="warn">对方也选了「'+(myRole==='A'?'甲':'乙')+'」，请一人选甲一人选乙</span>';
+      }
+    };
+  }
+  connect();
+
+  // ============ 碰一碰 ============
+  bumpBtn.onclick=()=>{
+    if(revealActive) return;
+    if(!myRole || !myEmotion){ statusEl.textContent='请先选择身份与情绪'; return; }
+    if(sentBump) return;
+    sentBump=true;
+    bumpBtn.classList.add('sent');
+    bumpBtn.textContent='已 碰 到';
+    bumpDone.textContent='等待对方触碰…';
+    broadcast({type:'bump', role:myRole, emotion:myEmotion});
+    renderStatus();
+    if(partnerBump) onPairComplete();
+  };
+
+  function broadcast(obj){
+    if(ws && ws.readyState===WebSocket.OPEN){ ws.send(JSON.stringify(obj)); }
+  }
+
+  // ============ 星穹浮现 ============
+  const reveal=$('reveal');
+  const rcv=$('revealCanvas'), rx=rcv.getContext('2d');
+  let raf=null, revealed=false;
+
+  function onPairComplete(){
+    revealActive=true;
+    const emotionSim=sim[myEmotion][partnerBump.emotion];
+    const cx=innerWidth/2, cy=innerHeight/2;
+
+    // 更新提示
+    statusEl.innerHTML='<span class="sim">情绪相似度 '+Math.round(emotionSim*100)+'%</span>';
+    $('revealSim').textContent='情绪相似度 '+Math.round(emotionSim*100)+'%';
+
+    rcv.width=innerWidth; rcv.height=innerHeight;
+    reveal.style.display='block';
+    const particles=[];
+    const n=420;
+    for(let i=0;i<n;i++){
+      const a=Math.random()*Math.PI*2;
+      const sp=(0.4+Math.random()*1.6)*(Math.random()<0.7?1:3);
+      particles.push({x:cx,y:cy,a:Math.cos(a)*sp, b:Math.sin(a)*sp, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp, life:1, decay:.004+Math.random()*.012, hue:Math.random()<.5?0:1});
+    }
+    const t0=performance.now();
+    function frame(now){
+      const t=(now-t0);
+      rx.clearRect(0,0,rcv.width,rcv.height);
+      rx.globalCompositeOperation='lighter';
+      let alive=0;
+      for(const p of particles){
+        p.x+=p.vx; p.y+=p.vy;
+        const tx=p.x-cx, ty=p.y-cy;
+        p.vx+=(-ty)*0.00035; p.vy+=(tx)*0.00035;
+        p.life-=p.decay;
+        if(p.life<=0) continue; alive++;
+        const r=p.life*3.2;
+        const col=p.hue? '214,222,255':'169,174,255';
+        rx.beginPath(); rx.arc(p.x,p.y,r,0,Math.PI*2);
+        rx.fillStyle='rgba('+col+','+(p.life*0.9)+')'; rx.fill();
+      }
+      if(t>1400 && !revealed){ revealed=true; }
+      if(alive>0 && t<2600){ raf=requestAnimationFrame(frame); }
+      else { rx.globalCompositeOperation='source-over'; }
+    }
+    raf=requestAnimationFrame(frame);
+  }
+
+  $('resetBtn').onclick=()=>{
+    revealActive=false; revealed=false; reveal.style.display='none'; cancelAnimationFrame(raf);
+    sentBump=false; partnerBump=null;
+    bumpBtn.classList.remove('sent'); bumpBtn.textContent='碰 一 碰';
+    bumpDone.textContent='';
+    statusEl.textContent='准备好 · 点击「碰一碰」';
+  };
+
+  // ============ 手机摇一摇（可选增强） ============
+  let lastX=0,lastY=0,lastZ=0,shakeAt=0;
+  function onMotion(e){
+    const a=e.accelerationIncludingGravity;
+    if(!a) return;
+    const g=Math.sqrt(a.x*a.x+a.y*a.y+a.z*a.z);
+    if(Math.abs(g-9.8)>4.5 && e.timeStamp-shakeAt>1200){
+      shakeAt=e.timeStamp; bumpBtn.click();
+    }
+  }
+  if(window.DeviceMotionEvent && typeof DeviceMotionEvent.requestPermission==='function'){
+    document.addEventListener('click', function once(){
+      DeviceMotionEvent.requestPermission().then(p=>{
+        if(p==='granted') window.addEventListener('devicemotion', onMotion);
+      }).catch(()=>{});
+    }, {once:true});
+  } else if(window.DeviceMotionEvent){
+    window.addEventListener('devicemotion', onMotion);
+  }
+
+  // ============ 主循环 ============
+  (function loop(){
+    const hy = revealActive ? 0.25 : 1;
+    drawUniverse(hy);
+    requestAnimationFrame(loop);
+  })();
+})();
+</script>
+</body>
+</html>

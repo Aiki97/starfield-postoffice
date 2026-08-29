@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>情绪守恒 · 星穹浮现 概念演示</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #05060f; font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; color: #e8ecff; }
+  #universe { position: fixed; inset: 0; z-index: 0; }
+  #stage { position: fixed; inset: 0; z-index: 1; }
+
+  /* 顶部标题 */
+  #title { position: absolute; top: 4.5vh; left: 0; right: 0; text-align: center; pointer-events: none; z-index: 3; }
+  #title h1 { font-size: 4.2vh; letter-spacing: .35em; font-weight: 600; color: #cfd8ff; text-shadow: 0 0 18px rgba(96,84,241,.6); }
+  #title p { margin-top: 1vh; font-size: 2vh; letter-spacing: .2em; color: #8b8fb8; }
+
+  /* 底部提示 */
+  #hint { position: absolute; bottom: 5vh; left: 0; right: 0; text-align: center; z-index: 3; pointer-events: none; }
+  #hint .chip { display: inline-block; padding: 1.1vh 2.6vh; border-radius: 999px; background: rgba(96,84,241,.14); border: 1px solid rgba(96,84,241,.4); color: #cfd8ff; font-size: 2vh; letter-spacing: .15em; }
+
+  /* 相似度仪表 */
+  #meter { position: absolute; top: 16vh; left: 50%; transform: translateX(-50%); width: 34vh; z-index: 3; text-align: center; }
+  #meter .label { font-size: 1.8vh; color: #8b8fb8; letter-spacing: .2em; margin-bottom: 1vh; }
+  #meter .bar { height: 1.4vh; border-radius: 999px; background: rgba(255,255,255,.08); overflow: hidden; border: 1px solid rgba(255,255,255,.12); }
+  #meter .fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, #4b3fe3, #a9aeff); transition: width .2s ease; box-shadow: 0 0 12px rgba(96,84,241,.8); }
+  #meter .val { margin-top: 1vh; font-size: 2.2vh; font-weight: 600; color: #cfd8ff; letter-spacing: .1em; }
+  #meter .state { margin-top: .6vh; font-size: 1.8vh; color: #8b8fb8; letter-spacing: .1em; min-height: 2.4vh; }
+
+  /* 同频阈值滑块 */
+  #threshold { position: absolute; top: 27vh; left: 50%; transform: translateX(-50%); width: 30vh; z-index: 3; text-align: center; }
+  #threshold .t-label { font-size: 1.8vh; color: #8b8fb8; letter-spacing: .15em; margin-bottom: .8vh; }
+  #threshold .t-label span { color: #cfd8ff; font-weight: 600; }
+  #thresholdRange { width: 100%; height: 3px; -webkit-appearance: none; appearance: none; background: rgba(255,255,255,.14); border-radius: 999px; outline: none; cursor: pointer; }
+  #thresholdRange::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 2.4vh; height: 2.4vh; border-radius: 50%; background: linear-gradient(135deg,#4b3fe3,#a9aeff); border: .3vh solid #fff; box-shadow: 0 0 10px rgba(96,84,241,.8); cursor: pointer; }
+  #thresholdRange::-moz-range-thumb { width: 2.4vh; height: 2.4vh; border-radius: 50%; background: linear-gradient(135deg,#4b3fe3,#a9aeff); border: .3vh solid #fff; box-shadow: 0 0 10px rgba(96,84,241,.8); cursor: pointer; }
+
+  /* 手表 */
+  .watch { position: absolute; width: 26vh; height: 26vh; cursor: grab; user-select: none; touch-action: none; z-index: 4; }
+  .watch.dragging { cursor: grabbing; }
+  .watch .band { position: absolute; left: 50%; width: 7vh; height: 30vh; transform: translateX(-50%); top: -2vh; background: linear-gradient(90deg, #1a1b2e, #2a2c46, #1a1b2e); border-radius: 1.6vh; z-index: 0; }
+  .watch .body { position: absolute; inset: 0; border-radius: 50%; background: radial-gradient(circle at 32% 28%, #2b2e4a, #14152a 70%); border: .6vh solid #3a3d5c; box-shadow: 0 0 0 1vh rgba(0,0,0,.35), 0 3vh 6vh rgba(0,0,0,.6), inset 0 0 4vh rgba(0,0,0,.6); z-index: 1; }
+  .watch .dial { position: absolute; inset: 3.2vh; border-radius: 50%; overflow: hidden; z-index: 2; background: radial-gradient(circle at 35% 30%, #0a0c1c, #000 68%); }
+  .watch .dial canvas { width: 100%; height: 100%; display: block; }
+  .watch .emotion { position: absolute; left: 0; right: 0; bottom: 2vh; text-align: center; z-index: 3; font-size: 2.4vh; font-weight: 600; letter-spacing: .25em; color: #e6e9ff; text-shadow: 0 0 10px rgba(96,84,241,.9); }
+  .watch .tag { position: absolute; top: -2vh; left: 50%; transform: translateX(-50%); z-index: 5; font-size: 1.6vh; letter-spacing: .2em; color: #8b8fb8; background: rgba(10,12,28,.7); padding: .6vh 1.6vh; border-radius: 999px; border: 1px solid rgba(255,255,255,.14); white-space: nowrap; }
+  .watch .picker { position: absolute; left: 50%; transform: translateX(-50%); top: calc(100% + 1.6vh); z-index: 5; display: flex; gap: .8vh; flex-wrap: wrap; justify-content: center; width: 34vh; }
+  .watch .picker button { padding: .7vh 1.4vh; border-radius: 999px; border: 1px solid rgba(255,255,255,.18); background: rgba(20,22,44,.7); color: #c3c8ee; font-size: 1.6vh; letter-spacing: .12em; cursor: pointer; transition: all .15s; }
+  .watch .picker button.active { background: rgba(96,84,241,.5); border-color: #a9aeff; color: #fff; box-shadow: 0 0 10px rgba(96,84,241,.7); }
+
+  /* 连接线 */
+  #link { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 2; pointer-events: none; }
+
+  /* 星穹浮现覆盖层 */
+  #reveal { position: fixed; inset: 0; z-index: 10; display: none; }
+  #reveal canvas { width: 100%; height: 100%; display: block; }
+  #reveal .text { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; pointer-events: none; }
+  #reveal .text .big { font-size: 6vh; letter-spacing: .4em; font-weight: 600; color: #fff; text-shadow: 0 0 30px rgba(169,174,255,.9); opacity: 0; animation: fadeIn 1.2s ease .6s forwards; }
+  #reveal .text .small { margin-top: 2vh; font-size: 2.4vh; letter-spacing: .25em; color: #cfd8ff; opacity: 0; animation: fadeIn 1.2s ease 1s forwards; }
+  #reveal .reset { position: absolute; bottom: 8vh; left: 0; right: 0; text-align: center; opacity: 0; animation: fadeIn 1s ease 1.6s forwards; }
+  #reveal .reset button { padding: 1.6vh 5vh; border-radius: 999px; border: 1px solid rgba(169,174,255,.6); background: rgba(96,84,241,.2); color: #fff; font-size: 2.2vh; letter-spacing: .2em; cursor: pointer; }
+  @keyframes fadeIn { to { opacity: 1; } }
+</style>
+</head>
+<body>
+  <canvas id="universe"></canvas>
+  <svg id="link"></svg>
+  <div id="stage">
+    <div id="title">
+      <h1>情 绪 守 恒</h1>
+      <p>手 表 靠 近 · 星 穹 浮 现</p>
+    </div>
+    <div id="meter">
+      <div class="label">情绪相似度</div>
+      <div class="bar"><div class="fill" id="meterFill"></div></div>
+      <div class="val" id="meterVal">0%</div>
+      <div class="state" id="meterState">将两块表靠近试试</div>
+    </div>
+
+    <div id="threshold">
+      <div class="t-label">同频阈值 <span id="thresholdVal">0.80</span></div>
+      <input type="range" id="thresholdRange" min="0.3" max="1" step="0.01" value="0.8" />
+    </div>
+
+    <div class="watch" id="watchA" style="left: 12%; top: 34%;">
+      <div class="band"></div>
+      <div class="body"></div>
+      <div class="dial"><canvas></canvas></div>
+      <div class="tag">佩戴者 · 甲</div>
+      <div class="emotion" id="emotionA">静谧</div>
+      <div class="picker" id="pickerA"></div>
+    </div>
+
+    <div class="watch" id="watchB" style="left: 62%; top: 34%;">
+      <div class="band"></div>
+      <div class="body"></div>
+      <div class="dial"><canvas></canvas></div>
+      <div class="tag">佩戴者 · 乙</div>
+      <div class="emotion" id="emotionB">思念</div>
+      <div class="picker" id="pickerB"></div>
+    </div>
+
+    <div id="hint"><div class="chip">拖动任意一块表 · 靠近另一块</div></div>
+  </div>
+
+  <div id="reveal">
+    <canvas id="revealCanvas"></canvas>
+    <div class="text">
+      <div class="big">星 穹 浮 现</div>
+      <div class="small">情绪同频 · 共享同一片宇宙</div>
+    </div>
+    <div class="reset"><button id="resetBtn">返回星空</button></div>
+  </div>
+
+<script>
+(function(){
+  // ============ 情绪定义 ============
+  const EMOTIONS = ['静谧','思念','灵感','释然','孤独'];
+  // 情绪相似度（对角线=同情绪=1.0）
+  const sim = {
+    静谧:{静谧:1,思念:.45,灵感:.5,释然:.6,孤独:.4},
+    思念:{静谧:.45,思念:1,灵感:.4,释然:.5,孤独:.6},
+    灵感:{静谧:.5,思念:.4,灵感:1,释然:.55,孤独:.35},
+    释然:{静谧:.6,思念:.5,灵感:.55,释然:1,孤独:.45},
+    孤独:{静谧:.4,思念:.6,灵感:.35,释然:.45,孤独:1}
+  };
+  // 相似度阈值（待标定）。现改为可调参数：滑块实时调整，便于对测
+  let threshold = 0.8;
+
+  // 简单确定性伪随机（用seed生成星座）
+  function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+  function drawConstellation(canvas, seed){
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+    ctx.clearRect(0,0,W,H);
+    const rand = mulberry32(seed);
+    const stars = [];
+    const n = 14 + Math.floor(rand()*8);
+    for(let i=0;i<n;i++){
+      const a = rand()*Math.PI*2;
+      const r = Math.sqrt(rand())*W*0.42;
+      stars.push({x:W/2+Math.cos(a)*r, y:H/2+Math.sin(a)*r});
+    }
+    // 连线（星座）
+    ctx.strokeStyle = 'rgba(169,174,255,.35)';
+    ctx.lineWidth = 1;
+    for(let i=0;i<stars.length-1;i++){
+      const s=stars[i], t=stars[i+1];
+      ctx.beginPath(); ctx.moveTo(s.x,s.y); ctx.lineTo(t.x,t.y); ctx.stroke();
+    }
+    // 星点
+    for(const s of stars){
+      const r = 1 + rand()*2.2;
+      const g = ctx.createRadialGradient(s.x,s.y,0,s.x,s.y,r*3);
+      g.addColorStop(0,'rgba(235,240,255,.95)');
+      g.addColorStop(.4,'rgba(169,174,255,.5)');
+      g.addColorStop(1,'rgba(169,174,255,0)');
+      ctx.fillStyle=g; ctx.beginPath(); ctx.arc(s.x,s.y,r*3,0,Math.PI*2); ctx.fill();
+    }
+  }
+
+  // ============ 初始化 ============
+  const watchA=document.getElementById('watchA'), watchB=document.getElementById('watchB');
+  const emoA=document.getElementById('emotionA'), emoB=document.getElementById('emotionB');
+  const dialA=watchA.querySelector('.dial canvas'), dialB=watchB.querySelector('.dial canvas');
+  const meterFill=document.getElementById('meterFill'), meterVal=document.getElementById('meterVal'), meterState=document.getElementById('meterState');
+  const linkSvg=document.getElementById('link');
+  let stateA='静谧', stateB='思念';
+
+  function buildPicker(container, current, onChange){
+    container.innerHTML='';
+    EMOTIONS.forEach(e=>{
+      const b=document.createElement('button');
+      b.textContent=e; if(e===current) b.classList.add('active');
+      b.onclick=()=>onChange(e);
+      container.appendChild(b);
+    });
+  }
+  buildPicker(document.getElementById('pickerA'), stateA, e=>{ stateA=e; emoA.textContent=e; drawConstellation(dialA, seedFor(e)); refreshPicker(); update(); });
+  buildPicker(document.getElementById('pickerB'), stateB, e=>{ stateB=e; emoB.textContent=e; drawConstellation(dialB, seedFor(e)); refreshPicker(); update(); });
+  function refreshPicker(){
+    document.querySelectorAll('.picker button').forEach(btn=>btn.classList.remove('active'));
+    // 重新打active
+    [...pickerA.children].forEach(b=>b.classList.toggle('active', b.textContent===stateA));
+    [...pickerB.children].forEach(b=>b.classList.toggle('active', b.textContent===stateB));
+  }
+  function seedFor(e){ let s=20260812; for(const c of e) s=(s*31+c.charCodeAt(0))%100000; return s; }
+  drawConstellation(dialA, seedFor(stateA));
+  drawConstellation(dialB, seedFor(stateB));
+
+  // 同频阈值滑块（对测时现场调参）
+  const thresholdRange=document.getElementById('thresholdRange');
+  const thresholdVal=document.getElementById('thresholdVal');
+  thresholdRange.addEventListener('input', ()=>{
+    threshold=parseFloat(thresholdRange.value);
+    thresholdVal.textContent=threshold.toFixed(2);
+    update();
+  });
+
+  // ============ 环境宇宙 ============
+  const uni=document.getElementById('universe'), uctx=uni.getContext('2d');
+  let uW,uH,ambient=[];
+  function resizeUniverse(){
+    uW=innerWidth; uH=innerHeight; uni.width=uW; uni.height=uH;
+    ambient=[]; const n=Math.floor(uW*uH/9000);
+    for(let i=0;i<n;i++) ambient.push({x:Math.random()*uW,y:Math.random()*uH,r:Math.random()*1.4+.3,ph:Math.random()*6.28,sp:.0006+Math.random()*.001});
+  }
+  function drawUniverse(hy){
+    uctx.clearRect(0,0,uW,uH);
+    for(const s of ambient){
+      const tw=.5+.5*Math.sin(performance.now()*s.sp*1000+s.ph);
+      const a=(0.15+.55*tw)*hy;
+      if(a<=0) continue;
+      uctx.beginPath(); uctx.arc(s.x,s.y,s.r,0,Math.PI*2);
+      uctx.fillStyle='rgba(214,222,255,'+a+')'; uctx.fill();
+    }
+  }
+  resizeUniverse(); addEventListener('resize', resizeUniverse);
+
+  // ============ 拖拽 ============
+  let dragging=null, dx=0, dy=0;
+  function centerOf(el){ const r=el.getBoundingClientRect(); return {x:r.left+r.width/2, y:r.top+r.height/2}; }
+  function onDown(el,e){
+    if(revealActive) return;
+    dragging=el; el.classList.add('dragging');
+    const r=el.getBoundingClientRect();
+    dx=e.clientX-r.left; dy=e.clientY-r.top;
+    e.preventDefault();
+  }
+  function onMove(e){
+    if(!dragging) return;
+    const x=e.clientX-dx, y=e.clientY-dy;
+    dragging.style.left=x+'px'; dragging.style.top=y+'px';
+    update();
+  }
+  function onUp(){ if(dragging) dragging.classList.remove('dragging'); dragging=null; }
+  watchA.addEventListener('pointerdown', e=>onDown(watchA,e));
+  watchB.addEventListener('pointerdown', e=>onDown(watchB,e));
+  addEventListener('pointermove', onMove);
+  addEventListener('pointerup', onUp);
+
+  // ============ 相似度 / 触发 ============
+  let revealActive=false;
+  function update(){
+    if(revealActive) return;
+    const ca=centerOf(watchA), cb=centerOf(watchB);
+    const dist=Math.hypot(cb.x-ca.x, cb.y-ca.y);
+    const maxDist=Math.min(innerWidth,innerHeight)*0.6;
+    const proximity=Math.max(0, Math.min(1, 1-dist/maxDist));
+    const emotionSim=sim[stateA][stateB];
+    const combined=emotionSim*proximity;
+    const pct=Math.round(combined*100);
+    meterFill.style.width=pct+'%';
+    meterVal.textContent=pct+'%';
+
+    // 连接线
+    linkSvg.innerHTML='';
+    if(dist < maxDist){
+      const NS='http://www.w3.org/2000/svg';
+      const ns=linkSvg.namespaceURI;
+      const line=document.createElementNS(ns,'line');
+      line.setAttribute('x1',ca.x); line.setAttribute('y1',ca.y);
+      line.setAttribute('x2',cb.x); line.setAttribute('y2',cb.y);
+      const alpha=Math.min(1, emotionSim*proximity+0.15);
+      line.setAttribute('stroke','rgba(96,84,241,'+alpha+')');
+      line.setAttribute('stroke-width',(2+proximity*3));
+      line.setAttribute('stroke-dasharray','6 6');
+      line.setAttribute('stroke-linecap','round');
+      linkSvg.appendChild(line);
+    }
+
+    if(emotionSim < threshold){
+      meterState.textContent='情绪未同频 · 需要相同情绪';
+    } else if(proximity < 0.62){
+      meterState.textContent='情绪同频 · 再靠近一点';
+    } else {
+      meterState.textContent='星穹浮现！';
+      triggerReveal(ca, cb);
+    }
+  }
+
+  // ============ 星穹浮现动画 ============
+  const reveal=document.getElementById('reveal');
+  const rcv=document.getElementById('revealCanvas'), rx=rcv.getContext('2d');
+  let raf=null, revealed=false;
+  function triggerReveal(ca,cb){
+    revealActive=true; revealed=false;
+    rcv.width=innerWidth; rcv.height=innerHeight;
+    reveal.style.display='block';
+    const cx=(ca.x+cb.x)/2, cy=(ca.y+cb.y)/2;
+    const particles=[];
+    const n=400;
+    for(let i=0;i<n;i++){
+      const a=Math.random()*Math.PI*2;
+      const sp=(0.4+Math.random()*1.6)*(Math.random()<0.7?1:3);
+      particles.push({x:cx,y:cy,a:Math.cos(a)*sp, b:Math.sin(a)*sp, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp, life:1, decay:.004+Math.random()*.012, hue:Math.random()<.5?0:1});
+    }
+    const t0=performance.now();
+    function frame(now){
+      const t=(now-t0);
+      rx.clearRect(0,0,rcv.width,rcv.height);
+      rx.globalCompositeOperation='lighter';
+      let alive=0;
+      for(const p of particles){
+        p.x+=p.vx; p.y+=p.vy;
+        // 涡旋
+        const ang=0.012*p.vx;
+        const tx=p.x-cx, ty=p.y-cy;
+        p.vx+=(-ty)*0.00035; p.vy+=(tx)*0.00035;
+        p.life-=p.decay;
+        if(p.life<=0) continue; alive++;
+        const r=p.life*3.2;
+        const col=p.hue? '214,222,255':'169,174,255';
+        rx.beginPath(); rx.arc(p.x,p.y,r,0,Math.PI*2);
+        rx.fillStyle='rgba('+col+','+(p.life*0.9)+')'; rx.fill();
+      }
+      if(t>1400 && !revealed){ revealed=true; }
+      if(alive>0 && t<2600){ raf=requestAnimationFrame(frame); }
+      else { rx.globalCompositeOperation='source-over'; }
+    }
+    raf=requestAnimationFrame(frame);
+  }
+  document.getElementById('resetBtn').onclick=()=>{
+    revealActive=false; reveal.style.display='none'; cancelAnimationFrame(raf);
+    // 复位两块表
+    watchA.style.left='12%'; watchA.style.top='34%';
+    watchB.style.left='62%'; watchB.style.top='34%';
+    meterFill.style.width='0%'; meterVal.textContent='0%';
+    meterState.textContent='将两块表靠近试试';
+    linkSvg.innerHTML='';
+  };
+
+  // ============ 主循环 ============
+  function loop(){
+    const hy = revealActive ? 0.25 : 1;
+    drawUniverse(hy);
+    requestAnimationFrame(loop);
+  }
+  loop();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+app:
+  name: 星穹邮局
+  type: react
+  entry: index.html
+  description: 星穹邮局 - 用AI解读你的情绪，在8万颗恒星中找到属于你的那颗星。写信倾诉心情，AI分析情绪并匹配恒星，在3D宇宙中交互。
+permissions:
+  - ai.llm.text
+  - storage.keyvalue
+  - network.fetch

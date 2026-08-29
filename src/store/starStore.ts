@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { StarData } from '../utils/parseHYG';
+import type { StarKnowledge } from '../data/starKnowledge';
 
 /** 情绪维度参数 */
 export interface EmotionVector {
@@ -25,6 +26,17 @@ export const ECHO_LABELS: Record<EchoType, string> = {
   cheer: '加油',
 };
 
+/** 实时流星事件（有人新认领了一颗星 → 划过的流星） */
+export interface LiveShootingStar {
+  id: number;
+  starId: number;
+  emotion: string;
+  ts: number;
+}
+
+/** 流星事件自增 id */
+let shootingSeq = 0;
+
 /** 用户投递的星星记录 */
 export interface StarLetter {
   starId: number;
@@ -34,19 +46,106 @@ export interface StarLetter {
   echoes: Record<EchoType, number>;
   /** 是否公开（别人能在星穹中看到） */
   isPublic: boolean;
+  /** 后端 emotions 表 id（回声上送时作为 emotionId，修复：原来误传 starId） */
+  emotionId?: number;
+  /** 时间胶囊：指定开启时间（ms），未到时间内容封印（寄给未来的自己） */
+  capsuleOpenAt?: number;
 }
 
 /** 公开星穹中的他人信件（匿名） */
 export interface PublicStar {
+  /** 后端 emotions 表 id（回声上送时作为 emotionId） */
+  id: number | string;
   starId: number;
   emotion: EmotionVector;
   createdAt: number;
   echoes: Record<EchoType, number>;
-  /** 不暴露原文，只暴露情绪标签 */
+  /** 匿名信件内容（后端已按 is_public 过滤） */
+  content: string;
 }
 
 // localStorage key
 const STORAGE_KEY = 'starfield-postoffice-letters';
+/** 已发送回声记录（starId 或 emotionId : echoType），用于本地去重与回滚 */
+const ECHO_KEY = 'starfield-postoffice-sent-echoes';
+/** 已收藏星光碎片 */
+const COLLECT_KEY = 'starfield-postoffice-collections';
+/** 星星命名（starId → 名字） */
+const STAR_NAME_KEY = 'starfield-postoffice-star-names';
+/** 我的星域名 */
+const DOMAIN_KEY = 'starfield-postoffice-domain';
+/** 儿童科普模式 */
+const KID_KEY = 'starfield-postoffice-kid-mode';
+/** 大字体模式（老年友好） */
+const FONT_KEY = 'starfield-postoffice-font-large';
+/** 星座连线开关（默认关闭：88 星座连线常驻会干扰沉浸感，按需打开） */
+const CONSTELLATION_KEY = 'starfield-postoffice-show-constellations';
+
+/** 读回声发送记录 */
+const loadSentEchoes = (): Set<string> => {
+  try {
+    const raw = localStorage.getItem(ECHO_KEY);
+    if (raw) return new Set(JSON.parse(raw));
+  } catch { /* ignore */ }
+  return new Set();
+};
+
+/** 写回声发送记录 */
+const saveSentEchoes = (set: Set<string>) => {
+  try {
+    localStorage.setItem(ECHO_KEY, JSON.stringify([...set]));
+  } catch { /* ignore */ }
+};
+
+/** 读收藏碎片 */
+const loadCollections = (): StarKnowledge[] => {
+  try {
+    const raw = localStorage.getItem(COLLECT_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch { /* ignore */ }
+  return [];
+};
+
+/** 读星星命名 */
+const loadStarNames = (): Record<number, string> => {
+  try {
+    const raw = localStorage.getItem(STAR_NAME_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch { /* ignore */ }
+  return {};
+};
+
+/** 读星域名 */
+const loadDomainName = (): string => {
+  try {
+    return localStorage.getItem(DOMAIN_KEY) || '我的星域';
+  } catch { /* ignore */ }
+  return '我的星域';
+};
+
+/** 读儿童模式 */
+const loadKidMode = (): boolean => {
+  try {
+    return localStorage.getItem(KID_KEY) === '1';
+  } catch { /* ignore */ }
+  return false;
+};
+
+/** 读大字体模式 */
+const loadLargeFont = (): boolean => {
+  try {
+    return localStorage.getItem(FONT_KEY) === '1';
+  } catch { /* ignore */ }
+  return false;
+};
+
+/** 读星座连线开关（默认关闭） */
+const loadShowConstellations = (): boolean => {
+  try {
+    return localStorage.getItem(CONSTELLATION_KEY) === '1';
+  } catch { /* ignore */ }
+  return false;
+};
 
 /** 从 localStorage 恢复数据 */
 const loadLetters = (): StarLetter[] => {
@@ -66,14 +165,14 @@ const saveLetters = (letters: StarLetter[]) => {
 
 // 预置的公开星穹数据（模拟他人投递）
 const PRESET_PUBLIC_STARS: PublicStar[] = [
-  { starId: 1001, emotion: { type: 'longing', temperature: 'cold', weight: 7, timeFeel: 'past', intensity: 8, valence: 3, arousal: 4, dominance: 2 }, createdAt: Date.now() - 86400000 * 3, echoes: { same: 12, understand: 8, better: 3, cheer: 5 } },
-  { starId: 2045, emotion: { type: 'loneliness', temperature: 'cold', weight: 9, timeFeel: 'present', intensity: 6, valence: 2, arousal: 2, dominance: 2 }, createdAt: Date.now() - 86400000 * 1, echoes: { same: 23, understand: 15, better: 7, cheer: 11 } },
-  { starId: 3102, emotion: { type: 'hope', temperature: 'warm', weight: 3, timeFeel: 'future', intensity: 7, valence: 8, arousal: 7, dominance: 7 }, createdAt: Date.now() - 86400000 * 5, echoes: { same: 5, understand: 3, better: 18, cheer: 22 } },
-  { starId: 4088, emotion: { type: 'regret', temperature: 'neutral', weight: 8, timeFeel: 'past', intensity: 9, valence: 2, arousal: 5, dominance: 2 }, createdAt: Date.now() - 86400000 * 2, echoes: { same: 19, understand: 14, better: 6, cheer: 4 } },
-  { starId: 5067, emotion: { type: 'anxiety', temperature: 'cold', weight: 6, timeFeel: 'present', intensity: 5, valence: 2, arousal: 8, dominance: 2 }, createdAt: Date.now() - 86400000 * 0.5, echoes: { same: 9, understand: 6, better: 2, cheer: 3 } },
-  { starId: 6230, emotion: { type: 'relief', temperature: 'warm', weight: 2, timeFeel: 'present', intensity: 4, valence: 7, arousal: 3, dominance: 6 }, createdAt: Date.now() - 86400000 * 7, echoes: { same: 7, understand: 11, better: 15, cheer: 9 } },
-  { starId: 7415, emotion: { type: 'loneliness', temperature: 'cold', weight: 8, timeFeel: 'past', intensity: 7, valence: 2, arousal: 3, dominance: 2 }, createdAt: Date.now() - 86400000 * 4, echoes: { same: 31, understand: 22, better: 8, cheer: 12 } },
-  { starId: 8590, emotion: { type: 'hope', temperature: 'warm', weight: 4, timeFeel: 'future', intensity: 8, valence: 8, arousal: 7, dominance: 7 }, createdAt: Date.now() - 86400000 * 0.2, echoes: { same: 3, understand: 2, better: 9, cheer: 14 } },
+  { id: 'p1', starId: 1001, content: '凌晨三点，我又想起你了。', emotion: { type: 'longing', temperature: 'cold', weight: 7, timeFeel: 'past', intensity: 8, valence: 3, arousal: 4, dominance: 2 }, createdAt: Date.now() - 86400000 * 3, echoes: { same: 12, understand: 8, better: 3, cheer: 5 } },
+  { id: 'p2', starId: 2045, content: '一个人吃饭，一个人走路，一个人看日落。', emotion: { type: 'loneliness', temperature: 'cold', weight: 9, timeFeel: 'present', intensity: 6, valence: 2, arousal: 2, dominance: 2 }, createdAt: Date.now() - 86400000 * 1, echoes: { same: 23, understand: 15, better: 7, cheer: 11 } },
+  { id: 'p3', starId: 3102, content: '撑过了今天，明天依然会来。', emotion: { type: 'hope', temperature: 'warm', weight: 3, timeFeel: 'future', intensity: 7, valence: 8, arousal: 7, dominance: 7 }, createdAt: Date.now() - 86400000 * 5, echoes: { same: 5, understand: 3, better: 18, cheer: 22 } },
+  { id: 'p4', starId: 4088, content: '如果能重来一次，我会把那些话说出口。', emotion: { type: 'regret', temperature: 'neutral', weight: 8, timeFeel: 'past', intensity: 9, valence: 2, arousal: 5, dominance: 2 }, createdAt: Date.now() - 86400000 * 2, echoes: { same: 19, understand: 14, better: 6, cheer: 4 } },
+  { id: 'p5', starId: 5067, content: '明天就要交论文了，我好慌。', emotion: { type: 'anxiety', temperature: 'cold', weight: 6, timeFeel: 'present', intensity: 5, valence: 2, arousal: 8, dominance: 2 }, createdAt: Date.now() - 86400000 * 0.5, echoes: { same: 9, understand: 6, better: 2, cheer: 3 } },
+  { id: 'p6', starId: 6230, content: '终于放下了，感觉整个人都轻了。', emotion: { type: 'relief', temperature: 'warm', weight: 2, timeFeel: 'present', intensity: 4, valence: 7, arousal: 3, dominance: 6 }, createdAt: Date.now() - 86400000 * 7, echoes: { same: 7, understand: 11, better: 15, cheer: 9 } },
+  { id: 'p7', starId: 7415, content: '如果那时候没有搬家，我们是不是还会一起看星星。', emotion: { type: 'loneliness', temperature: 'cold', weight: 8, timeFeel: 'past', intensity: 7, valence: 2, arousal: 3, dominance: 2 }, createdAt: Date.now() - 86400000 * 4, echoes: { same: 31, understand: 22, better: 8, cheer: 12 } },
+  { id: 'p8', starId: 8590, content: '新的城市，新的开始，一切都会好起来的。', emotion: { type: 'hope', temperature: 'warm', weight: 4, timeFeel: 'future', intensity: 8, valence: 8, arousal: 7, dominance: 7 }, createdAt: Date.now() - 86400000 * 0.2, echoes: { same: 3, understand: 2, better: 9, cheer: 14 } },
 ];
 
 interface StarStore {
@@ -85,7 +184,15 @@ interface StarStore {
 
   letters: StarLetter[];
   addLetter: (letter: StarLetter) => void;
+  /** 合并服务端"我的星图"（按 starId 去重，服务端优先），修复双写不同步 */
+  mergeLetters: (letters: StarLetter[]) => void;
   addEcho: (starId: number, echoType: EchoType) => void;
+  /** 回声回滚（发送失败时扣除本地乐观计数） */
+  removeEcho: (starId: number, echoType: EchoType) => void;
+  /** 已发送回声集合（本地去重） */
+  sentEchoes: Set<string>;
+  hasEchoSent: (key: string) => boolean;
+  markEchoSent: (key: string) => void;
 
   currentLetter: string;
   setCurrentLetter: (text: string) => void;
@@ -107,8 +214,39 @@ interface StarStore {
   publicStars: PublicStar[];
   /** 设置公开星穹（从后端加载） */
   setPublicStars: (stars: PublicStar[]) => void;
-  /** 向公开星穹发送回声 */
-  sendEcho: (starId: number, echoType: EchoType) => void;
+  /** 向公开星穹发送回声（emotionId 为后端 emotions.id） */
+  sendEcho: (emotionId: number | string, echoType: EchoType) => void;
+  /** 公开星回声回滚 */
+  removePublicEcho: (emotionId: number | string, echoType: EchoType) => void;
+
+  /** 已收藏星光碎片（个人星图百科） */
+  collections: StarKnowledge[];
+  toggleCollect: (knowledge: StarKnowledge) => void;
+  hasCollected: (name: string) => boolean;
+
+  /** 星星命名（认领感） */
+  starNames: Record<number, string>;
+  setName: (starId: number, name: string) => void;
+
+  /** 我的星域名 */
+  domainName: string;
+  setDomainName: (name: string) => void;
+
+  /** 儿童科普模式（分龄内容分级） */
+  kidMode: boolean;
+  setKidMode: (on: boolean) => void;
+
+  /** 当前聚焦星座（连线高亮 + 信息面板） */
+  constellationFocus: string | null;
+  setConstellationFocus: (id: string | null) => void;
+
+  /** 大字体模式（老年友好：全局 UI 放大） */
+  largeFont: boolean;
+  setLargeFont: (on: boolean) => void;
+
+  /** 星座连线开关（默认关闭，避免 88 星座常驻干扰沉浸感） */
+  showConstellations: boolean;
+  setShowConstellations: (on: boolean) => void;
 
   loading: boolean;
   setLoading: (loading: boolean) => void;
@@ -153,6 +291,11 @@ interface StarStore {
   /** 相机飞行目标附带情绪（用于情绪定位偏移） */
   cameraTargetEmotion: string | null;
   setCameraTargetEmotion: (e: string | null) => void;
+
+  /** 实时流星队列（最多保留 8 条，渲染完自动清理） */
+  shootingStars: LiveShootingStar[];
+  addShootingStar: (s: Omit<LiveShootingStar, 'id'>) => void;
+  removeShootingStar: (id: number) => void;
 }
 
 export const useStarStore = create<StarStore>((set, get) => ({
@@ -168,6 +311,16 @@ export const useStarStore = create<StarStore>((set, get) => ({
     saveLetters(next);
     set({ letters: next });
   },
+  mergeLetters: (remote) => {
+    const local = get().letters;
+    const remoteByStar = new Map(remote.map((l) => [l.starId, l]));
+    // 服务端优先：同 starId 用服务端数据（含 emotionId/回声计数），本地独有的保留
+    const merged = [...local.map((l) => remoteByStar.get(l.starId) || l), ...remote.filter((r) => !local.some((l) => l.starId === r.starId))];
+    if (merged.length !== local.length) {
+      saveLetters(merged);
+      set({ letters: merged });
+    }
+  },
   addEcho: (starId, echoType) => {
     const next = get().letters.map((l) =>
       l.starId === starId
@@ -176,6 +329,23 @@ export const useStarStore = create<StarStore>((set, get) => ({
     );
     saveLetters(next);
     set({ letters: next });
+  },
+  removeEcho: (starId, echoType) => {
+    const next = get().letters.map((l) =>
+      l.starId === starId
+        ? { ...l, echoes: { ...l.echoes, [echoType]: Math.max(0, l.echoes[echoType] - 1) } }
+        : l,
+    );
+    saveLetters(next);
+    set({ letters: next });
+  },
+  sentEchoes: loadSentEchoes(),
+  hasEchoSent: (key) => get().sentEchoes.has(key),
+  markEchoSent: (key) => {
+    const next = new Set(get().sentEchoes);
+    next.add(key);
+    saveSentEchoes(next);
+    set({ sentEchoes: next });
   },
 
   currentLetter: '',
@@ -195,13 +365,66 @@ export const useStarStore = create<StarStore>((set, get) => ({
 
   publicStars: PRESET_PUBLIC_STARS,
   setPublicStars: (stars) => set({ publicStars: stars }),
-  sendEcho: (starId, echoType) => {
+  sendEcho: (emotionId, echoType) => {
     const next = get().publicStars.map((s) =>
-      s.starId === starId
+      String(s.id) === String(emotionId)
         ? { ...s, echoes: { ...s.echoes, [echoType]: s.echoes[echoType] + 1 } }
         : s,
     );
     set({ publicStars: next });
+  },
+  /** 公开星回声回滚 */
+  removePublicEcho: (emotionId, echoType) => {
+    const next = get().publicStars.map((s) =>
+      String(s.id) === String(emotionId)
+        ? { ...s, echoes: { ...s.echoes, [echoType]: Math.max(0, s.echoes[echoType] - 1) } }
+        : s,
+    );
+    set({ publicStars: next });
+  },
+
+  collections: loadCollections(),
+  toggleCollect: (knowledge) => {
+    const next = get().collections.some((k) => k.name === knowledge.name)
+      ? get().collections.filter((k) => k.name !== knowledge.name)
+      : [...get().collections, knowledge];
+    try { localStorage.setItem(COLLECT_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+    set({ collections: next });
+  },
+  hasCollected: (name) => get().collections.some((k) => k.name === name),
+
+  starNames: loadStarNames(),
+  setName: (starId, name) => {
+    const next = { ...get().starNames, [starId]: name };
+    try { localStorage.setItem(STAR_NAME_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+    set({ starNames: next });
+  },
+
+  domainName: loadDomainName(),
+  setDomainName: (name) => {
+    try { localStorage.setItem(DOMAIN_KEY, name); } catch { /* ignore */ }
+    set({ domainName: name });
+  },
+
+  kidMode: loadKidMode(),
+  setKidMode: (on) => {
+    try { localStorage.setItem(KID_KEY, on ? '1' : ''); } catch { /* ignore */ }
+    set({ kidMode: on });
+  },
+
+  constellationFocus: null,
+  setConstellationFocus: (id) => set({ constellationFocus: id }),
+
+  largeFont: loadLargeFont(),
+  setLargeFont: (on) => {
+    try { localStorage.setItem(FONT_KEY, on ? '1' : ''); } catch { /* ignore */ }
+    set({ largeFont: on });
+  },
+
+  showConstellations: loadShowConstellations(),
+  setShowConstellations: (on) => {
+    try { localStorage.setItem(CONSTELLATION_KEY, on ? '1' : ''); } catch { /* ignore */ }
+    set({ showConstellations: on });
   },
 
   loading: false,
@@ -243,4 +466,14 @@ export const useStarStore = create<StarStore>((set, get) => ({
   /** 相机飞行目标附带情绪 */
   cameraTargetEmotion: null,
   setCameraTargetEmotion: (e) => set({ cameraTargetEmotion: e }),
+
+  shootingStars: [],
+  addShootingStar: (s) => {
+    const item: LiveShootingStar = { ...s, id: ++shootingSeq };
+    const next = [...get().shootingStars, item].slice(-8);
+    set({ shootingStars: next });
+  },
+  removeShootingStar: (id) => {
+    set({ shootingStars: get().shootingStars.filter((x) => x.id !== id) });
+  },
 }));
