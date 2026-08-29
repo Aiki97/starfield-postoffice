@@ -23,10 +23,12 @@
  */
 
 import { mkdirSync, copyFileSync, readdirSync, statSync, writeFileSync, rmSync, existsSync } from 'fs';
-import { join, resolve } from 'path';
+import { join, resolve, dirname } from 'path';
+import { fileURLToPath } from 'url';
 import { execSync } from 'child_process';
 
-const ROOT = resolve('C:\\Users\\1\\Desktop\\星穹邮局');
+// 动态推导项目根（修复：原先硬编码桌面废弃路径，跨设备会失败）
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = join(ROOT, 'tencent_deploy');
 // 注意：目录名必须用 ASCII（微信云托管/容器构建不支持中文路径，会在 docker build context 阶段失败）
 const DEPLOY = join(OUT, 'starfield-tencent-deploy');
