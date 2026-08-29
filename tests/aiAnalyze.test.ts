@@ -8,6 +8,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   parseEmotion,
+  AI_PROMPT,
   analyzeWithAI,
 } from '../server/aiAnalyze';
 
@@ -101,5 +102,15 @@ describe('analyzeWithAI - 无 Key 降级', () => {
     const r = await analyzeWithAI('今天有点累，但还好');
     // 要么 null，要么是结构完整的 EmotionResult
     expect(r === null || (r && typeof r.type === 'string' && 'valence' in r)).toBe(true);
+  });
+});
+describe('疏导边界（危机与严重度引导规则必须保留）', () => {
+  it('AI_PROMPT 必须包含危机转介引导（心理援助热线）', () => {
+    expect(AI_PROMPT).toContain('12356');
+    expect(AI_PROMPT).toContain('心理援助');
+  });
+
+  it('AI_PROMPT 必须包含严重度感知的 advice 规则（低落时不强推大目标）', () => {
+    expect(AI_PROMPT).toContain('先求稳');
   });
 });

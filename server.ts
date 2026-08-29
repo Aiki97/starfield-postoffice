@@ -36,6 +36,7 @@ import {
   type EmotionResult,
 } from './src/utils/emotionCore';
 import { analyzeWithAI, AI_STATUS, type AIAnalysis } from './server/aiAnalyze';
+import { detectCrisis } from './server/crisis';
 import { computeMoodTrend, type EmotionRecord } from './server/emotionalTrend';
 
 // 本地开发：加载 .env（Node ≥20.12 原生支持；生产环境由平台注入环境变量，无 .env 时静默跳过）
@@ -97,6 +98,7 @@ const isSpamContent = (text: string): boolean => {
 const CRISIS_KEYWORDS = [
   '自杀', '不想活', '活不下去', '轻生', '结束生命', '自残', '伤害自己',
   '割腕', '安眠药', '跳楼', '想死', '活着没意思', '没有活下去', '自我了断', '了结自己',
+  '结束一切', '一了百了', '撑不下去', '撑不住',
 ];
 
 export const CRISIS_MESSAGE = [
@@ -107,8 +109,6 @@ export const CRISIS_MESSAGE = [
   '你并不孤单，这些感受值得被认真对待。',
 ].join('\n');
 
-const detectCrisis = (text: string): boolean =>
-  CRISIS_KEYWORDS.some((w) => text.includes(w));
 
 // ============================================================
 // Express 初始化
