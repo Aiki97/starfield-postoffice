@@ -213,6 +213,25 @@ const SCHEMA_SQLITE = `
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_telemetry_event ON telemetry (event);
+  CREATE TABLE IF NOT EXISTS phq9_scores (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    TEXT NOT NULL,
+    total      INTEGER NOT NULL,
+    level      TEXT NOT NULL,
+    self_harm  INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    CHECK (total BETWEEN 0 AND 27)
+  );
+  CREATE INDEX IF NOT EXISTS idx_phq9_user ON phq9_scores (user_id, created_at);
+  CREATE TABLE IF NOT EXISTS feedback (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     TEXT NOT NULL,
+    mood_before INTEGER NOT NULL,
+    mood_after  INTEGER NOT NULL,
+    comment     TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_feedback_user ON feedback (user_id);
 `;
 
 const SCHEMA_MYSQL = `
@@ -273,6 +292,23 @@ const SCHEMA_MYSQL = `
     meta       TEXT NOT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     KEY idx_telemetry_event (event)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;  CREATE TABLE IF NOT EXISTS phq9_scores (
+    id         BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id    VARCHAR(64) NOT NULL,
+    total      INT NOT NULL,
+    level      VARCHAR(20) NOT NULL,
+    self_harm  TINYINT NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_phq9_user (user_id, created_at)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  CREATE TABLE IF NOT EXISTS feedback (
+    id          BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id     VARCHAR(64) NOT NULL,
+    mood_before INT NOT NULL,
+    mood_after  INT NOT NULL,
+    comment     TEXT,
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_feedback_user (user_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 `;
 
@@ -614,13 +650,78 @@ app.get('/api/my/trends', async (req, res) => {
       LIMIT 10
     `, [userId]);
 
-    res.json(computeMoodTrend(rows as unknown as EmotionRecord[]));
+    const phq9Rows = await db.queryAll<{ total: number; level: string; self_harm: number; created_at: string }>(
+      'SELECT total, level, self_harm, created_at FROM phq9_scores WHERE user_id = ? ORDER BY created_at DESC LIMIT 6',
+      [userId],
+    );
+    // PHQ-9 持续照护：连续 ≥2 期达到中重度（总分>=10）或自伤意念为真 -> needsCare
+    let phq9: {
+      latestTotal: number; latestLevel: string;
+      consecutiveModerate: number; needsCare: boolean; hasSelfHarm: boolean;
+    } | null = null;
+    if (phq9Rows.length > 0) {
+      let consecutive = 0;
+      let hasSelfHarm = false;
+      for (const r of phq9Rows) {
+        if (r.self_harm === 1) hasSelfHarm = true;
+        if (r.total >= 10 || r.self_harm === 1) consecutive++; else break;
+      }
+      phq9 = {
+        latestTotal: phq9Rows[0].total,
+        latestLevel: phq9Rows[0].level,
+        consecutiveModerate: consecutive,
+        needsCare: consecutive >= 2 || hasSelfHarm,
+        hasSelfHarm,
+      };
+    }
+    res.json({ ...computeMoodTrend(rows as unknown as EmotionRecord[]), phq9 });
   } catch (e) {
     console.error('获取情绪趋势失败:', e);
     res.status(500).json({ error: '服务器内部错误' });
   }
 });
 
+// 3.6 POST /api/phq9 —— PHQ-9 自评落库（只存总分/分级/自伤标志，不存题目；支撑持续照护）
+const phq9Limiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: '操作过于频繁，请稍后再试' },
+});
+app.post('/api/phq9', phq9Limiter, async (req, res) => {
+  try {
+    const { userId, total, level, selfHarm } = req.body;
+    if (!userId || typeof total !== 'number') return res.status(400).json({ error: '缺少必要参数' });
+    if (total < 0 || total > 27) return res.status(400).json({ error: '总分需在 0-27 之间' });
+    const VALID_LEVELS = ['minimal', 'mild', 'moderate', 'moderately_severe', 'severe'];
+    const lv = VALID_LEVELS.includes(level) ? level : 'minimal';
+    await db.run(
+      'INSERT INTO phq9_scores (user_id, total, level, self_harm) VALUES (?, ?, ?, ?)',
+      [userId, total, lv, selfHarm === true || selfHarm === 1 ? 1 : 0],
+    );
+    res.status(201).json({ ok: true });
+  } catch (e) {
+    console.error('PHQ-9 自评落库失败:', e);
+    res.status(500).json({ error: '服务器内部错误' });
+  }
+});
+
+// 3.7 GET /api/my/phq9 —— 最近自评历史（供情绪档案回看）
+app.get('/api/my/phq9', async (req, res) => {
+  try {
+    const userId = req.query.userId as string;
+    if (!userId) return res.status(400).json({ error: '缺少 userId' });
+    const rows = await db.queryAll<{ total: number; level: string; created_at: string }>(
+      'SELECT total, level, created_at FROM phq9_scores WHERE user_id = ? ORDER BY created_at DESC LIMIT 10',
+      [userId],
+    );
+    res.json(rows);
+  } catch (e) {
+    console.error('获取自评历史失败:', e);
+    res.status(500).json({ error: '服务器内部错误' });
+  }
+});
 // 4. POST /api/echoes
 app.post('/api/echoes', echoLimiter, async (req, res) => {
   try {
@@ -695,6 +796,34 @@ app.post('/api/telemetry', telemetryLimiter, async (req, res) => {
 });
 
 // 4.7 管理端统计（adminGuard：Bearer token + 失败锁定 + 审计）——"一手数据"看板
+// 4.9 POST /api/feedback —— 真人反馈闭环（写前/写后感受 1-10 + 可选一句话，匿名聚合）
+const feedbackLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: '提交过于频繁' },
+});
+app.post('/api/feedback', feedbackLimiter, async (req, res) => {
+  try {
+    const { userId, moodBefore, moodAfter, comment } = req.body;
+    if (!userId) return res.status(400).json({ error: '缺少 userId' });
+    const before = Number(moodBefore);
+    const after = Number(moodAfter);
+    if (!Number.isFinite(before) || !Number.isFinite(after)) return res.status(400).json({ error: '感受分需为 1-10 的数字' });
+    const b = Math.max(1, Math.min(10, Math.round(before)));
+    const a = Math.max(1, Math.min(10, Math.round(after)));
+    const cmt = typeof comment === 'string' ? comment.trim().slice(0, 200) : '';
+    await db.run(
+      'INSERT INTO feedback (user_id, mood_before, mood_after, comment) VALUES (?, ?, ?, ?)',
+      [userId, b, a, cmt || null],
+    );
+    res.status(201).json({ ok: true });
+  } catch (e) {
+    console.error('反馈入库失败:', e);
+    res.status(500).json({ error: '服务器内部错误' });
+  }
+});
 app.get('/api/analytics/summary', adminGuard, async (req, res) => {
   try {
     const total = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM telemetry');
@@ -724,6 +853,27 @@ app.get('/api/analytics/summary', adminGuard, async (req, res) => {
       } catch { /* 忽略坏行 */ }
     }
     const topFeatures = Object.entries(featureUsage).sort((a, b) => b[1] - a[1]).slice(0, 20);
+    // PHQ-9 自评聚合（只统计分数分布，不涉及任何作答内容）
+    const phq9Rows = await db.queryAll<{ total: number; self_harm: number }>(
+      'SELECT total, self_harm FROM phq9_scores',
+    );
+    const phq9 = {
+      count: phq9Rows.length,
+      selfHarmSignals: phq9Rows.filter((r) => r.self_harm === 1).length,
+      moderateOrAbove: phq9Rows.filter((r) => r.total >= 10).length,
+    };
+
+    // 真人反馈聚合（写后感受比写前高 -> moodBetter）
+    const feedbackRows = await db.queryAll<{ mood_before: number; mood_after: number }>(
+      'SELECT mood_before, mood_after FROM feedback',
+    );
+    const feedback = {
+      count: feedbackRows.length,
+      moodBetter: feedbackRows.filter((r) => r.mood_after > r.mood_before).length,
+      averageDelta: feedbackRows.length > 0
+        ? Number((feedbackRows.reduce((sum, r) => sum + (r.mood_after - r.mood_before), 0) / feedbackRows.length).toFixed(2))
+        : null,
+    };
 
     res.json({
       generatedAt: new Date().toISOString(),
@@ -737,6 +887,8 @@ app.get('/api/analytics/summary', adminGuard, async (req, res) => {
       events,
       emotionDistribution: emotionDist,
       topFeatures,
+      phq9,
+      feedback,
       note: '本统计仅含行为元数据，不包含任何信件内容；内容已' + (shouldEncrypt() ? 'AES-256-GCM 加密存储' : '明文存储（建议生产配置 ENCRYPT_KEY）'),
     });
   } catch (e) {

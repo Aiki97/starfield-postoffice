@@ -7,6 +7,7 @@
 
 import type { EmotionVector } from '../store/starStore';
 import { xhrFetch } from './fetchWrapper';
+import type { Phq9Level } from './phq9';
 
 // 开发环境走 Vite proxy → localhost:3001，生产同域 /api；
 // 纯前端托管（灵光闪应用）时用 VITE_API_BASE 指向已部署后端，让人测数据真实入库
@@ -130,6 +131,14 @@ export interface MoodTrend {
   lowCount: number;
   lastType: string;
   message?: string;
+  /** PHQ-9 持续照护：连续自评中重度/自伤意念为真时 needsCare=true（前端据此显示关怀条） */
+  phq9?: {
+    latestTotal: number;
+    latestLevel: string;
+    consecutiveModerate: number;
+    needsCare: boolean;
+    hasSelfHarm: boolean;
+  } | null;
 }
 
 // ============================================================
@@ -233,6 +242,59 @@ export const checkHealth = async (): Promise<boolean> => {
     const res = await xhrFetch(`${API_BASE}/health`);
     const data = await res.json();
     return data.ok === true;
+  } catch {
+    return false;
+  }
+};
+// ============================================================
+// PHQ-9 自评 / 真人反馈（数据层：持续照护 + 反馈闭环）
+// ============================================================
+
+/** 提交 PHQ-9 自评结果落库（只存总分/分级/自伤标志，不存题目；失败静默不打扰） */
+export const submitPhq9 = async (
+  total: number,
+  level: Phq9Level,
+  riskItem9: boolean,
+): Promise<void> => {
+  try {
+    await xhrFetch(`${API_BASE}/phq9`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: getUserId(), total, level, selfHarm: riskItem9 }),
+    });
+  } catch { /* 隐私与可用性优先：不阻塞用户 */ }
+};
+
+export interface Phq9HistoryItem {
+  total: number;
+  level: string;
+  created_at: string;
+}
+
+/** 我的 PHQ-9 自评历史（供情绪档案回看） */
+export const getMyPhq9 = async (): Promise<Phq9HistoryItem[]> => {
+  try {
+    const res = await xhrFetch(`${API_BASE}/my/phq9?userId=${getUserId()}`, { retry: true });
+    if (!res.ok) return [];
+    return res.json();
+  } catch {
+    return [];
+  }
+};
+
+/** 真人反馈：写完信前/后的感受（1-10）+ 可选一句话（匿名聚合，用于验证"被读懂"的疗愈效果） */
+export const submitFeedback = async (
+  moodBefore: number,
+  moodAfter: number,
+  comment?: string,
+): Promise<boolean> => {
+  try {
+    const res = await xhrFetch(`${API_BASE}/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: getUserId(), moodBefore, moodAfter, comment }),
+    });
+    return res.ok;
   } catch {
     return false;
   }

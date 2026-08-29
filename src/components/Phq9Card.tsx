@@ -5,7 +5,7 @@
  * 边界：
  * - 结果页始终显示免责声明（自评参考，不做诊断）。
  * - 重度 / 第 9 项阳性 -> 只展示求助渠道（12356），不输出诊断。
- * - 自评结果不落库、不上报（本地瞬时工具，隐私优先）。
+ * - 落库仅存总分/分级/自伤标志（不存题目与作答，隐私最小化），用于长期持续照护。
  */
 import { useState } from 'react';
 import {
@@ -15,6 +15,7 @@ import {
   PHQ9_DISCLAIMER,
   type Phq9Result,
 } from '../utils/phq9';
+import { submitPhq9 } from '../utils/api';
 
 const HELP_LINES = [
   '全国 24 小时心理援助热线：12356',
@@ -30,7 +31,10 @@ export const Phq9Card = ({ onClose }: { onClose: () => void }) => {
 
   const submit = () => {
     if (!canSubmit) return;
-    setResult(scorePhq9(answers));
+    const r = scorePhq9(answers);
+    setResult(r);
+    // 长期照护：只上报总分/分级/自伤标志；失败静默，绝不影响用户看结果
+    void submitPhq9(r.total, r.level, r.riskItem9);
   };
 
   const reset = () => {

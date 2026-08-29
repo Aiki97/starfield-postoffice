@@ -7,6 +7,7 @@ import { sendShootingStar } from '../utils/live';
 import type { StarData } from '../utils/parseHYG';
 import { ShareCard } from './ShareCard';
 import { startDictation, stopDictation, isSpeechRecognitionSupported } from '../utils/speech';
+import { FeedbackStrip } from './FeedbackStrip';
 import { track } from '../utils/telemetry';
 import s from './LetterModal.module.css';
 
@@ -470,6 +471,8 @@ export const LetterModal = () => {
                 <div style={{ fontSize: 11, color: '#6a7a90', marginTop: 6 }}>—— 星星的回音</div>
               </div>
             )}
+            {/* 真人反馈闭环：写完后的感受（可选、匿名） */}
+            <FeedbackStrip />
             <div className={s.resultActions}>
               <button className={s.resultBtn} onClick={close}>
                 静静注视它

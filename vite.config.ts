@@ -114,6 +114,7 @@ export default defineConfig({
         projection: 'projection.html',
         phone: 'phone.html',
         bumpDemo: 'emotion-watch-bump.html',
+        admin: 'admin.html',
         dragDemo: 'emotion-watch-demo.html',
       },
       // 拆包：大依赖进独立 vendor chunk（修复 starLoader 825KB 超限）
