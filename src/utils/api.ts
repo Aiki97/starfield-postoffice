@@ -44,10 +44,13 @@ export interface StarResult {
   color: [number, number, number];
 }
 
+/** 提交返回的情绪向量：reply/advice 为 AI 疏导链路的可选增强字段（GLM 未给出时后端已用本地模板兜底） */
+export type SubmitEmotion = EmotionVector & { reply?: string; advice?: string };
+
 export interface SubmitResult {
   success: boolean;
   id: number;
-  emotion: EmotionVector;
+  emotion: SubmitEmotion;
   star: StarResult;
   /** 危机干预：命中自伤/抑郁关键词时触发（合规红线落地） */
   crisis?: { triggered: boolean; message: string };

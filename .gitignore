@@ -43,3 +43,6 @@ starfield-postoffice-product-report/
 *.tmp
 *.bak
 *.tsbuildinfo
+
+# 归档的历史遗留目录（含旧副本与打包物，防误提交）
+_archive_legacy/

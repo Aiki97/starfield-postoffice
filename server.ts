@@ -32,9 +32,10 @@ import {
   analyzeEmotionLocal,
   buildMatchTargets,
   pickBestStar,
+  emotionReplyText,
   type EmotionResult,
 } from './src/utils/emotionCore';
-import { analyzeWithAI, AI_STATUS } from './server/aiAnalyze';
+import { analyzeWithAI, AI_STATUS, type AIAnalysis } from './server/aiAnalyze';
 import { computeMoodTrend, type EmotionRecord } from './server/emotionalTrend';
 
 // 本地开发：加载 .env（Node ≥20.12 原生支持；生产环境由平台注入环境变量，无 .env 时静默跳过）
@@ -435,8 +436,11 @@ app.post('/api/analyze', async (req, res) => {
       return res.status(400).json({ error: '文字长度需在 1-500 字之间' });
     }
     const aiResult = await analyzeWithAI(text);
-    if (aiResult) return res.json(aiResult);
-    res.json(analyzeEmotionLocal(text));
+    if (aiResult) {
+      return res.json({ ...aiResult, reply: aiResult.reply || emotionReplyText(aiResult.type) });
+    }
+    const local = analyzeEmotionLocal(text);
+    res.json({ ...local, reply: emotionReplyText(local.type) });
   } catch (e) {
     res.status(500).json({ error: '情绪分析失败' });
   }
@@ -502,7 +506,8 @@ app.post('/api/stars/submit', submitLimiter, async (req, res) => {
       return res.status(400).json({ error: check.message || '内容不符合社区规范' });
     }
 
-    const emotion = (await analyzeWithAI(content)) ?? analyzeEmotionLocal(content);
+    let emotion: AIAnalysis = (await analyzeWithAI(content)) ?? (analyzeEmotionLocal(content) as AIAnalysis);
+    if (!emotion.reply) emotion = { ...emotion, reply: emotionReplyText(emotion.type) };
     const crisis = detectCrisis(content);
     const star = await matchStarInDB(emotion);
     if (!star) return res.status(500).json({ error: '星表为空，无法匹配' });

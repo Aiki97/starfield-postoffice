@@ -40,7 +40,9 @@ const AI_PROMPT = `你是一个细腻的中文情绪分析专家。请设身处�
   "intensity": 1-10,
   "valence": 1-10,
   "arousal": 1-10,
-  "dominance": 1-10
+  "dominance": 1-10,
+  "reply": "写给这位写信人的一段共情回应（1-3 句）",
+  "advice": "一条可立即执行的自我关怀小建议（一句话）"
 }
 
 字段含义：
@@ -52,6 +54,8 @@ const AI_PROMPT = `你是一个细腻的中文情绪分析专家。请设身处�
 - valence: 效价（积极↔消极），1=极消极，10=极积极
 - arousal: 唤醒度（平静↔激动），1=极平静，10=极亢奋
 - dominance: 支配感（失控↔掌控），1=完全失控/无力，10=完全掌控
+- reply: 直接写给写信人的情感回应——1-3 句，共情且具体（可回应信中细节），不诊断、不说教、不给空洞安慰，不逐字复述原文
+- advice: 一条具体、可执行、语气温暖的自我关怀小建议（一句话）
 
 文字内容：`;
 
@@ -67,7 +71,9 @@ export const AI_STATUS = {
 };
 
 /** 从模型输出中提取并校验情绪 JSON（任一字段非法即判失败，走降级）。导出供单测 */
-export const parseEmotion = (raw: string): EmotionResult | null => {
+export type AIAnalysis = EmotionResult & { reply?: string; advice?: string };
+
+export const parseEmotion = (raw: string): AIAnalysis | null => {
   const matched = raw.match(/\{[\s\S]*\}/);
   if (!matched) return null;
   try {
@@ -85,6 +91,11 @@ export const parseEmotion = (raw: string): EmotionResult | null => {
       const base = Number.isFinite(raw) ? raw : fallback;
       return Math.max(1, Math.min(10, Math.round(base)));
     };
+    const clean = (v: unknown, maxLen: number): string | undefined => {
+      if (typeof v !== 'string') return undefined;
+      const s = v.trim();
+      return s ? s.slice(0, maxLen) : undefined;
+    };
     return {
       type: p.type,
       temperature: p.temperature,
@@ -94,6 +105,8 @@ export const parseEmotion = (raw: string): EmotionResult | null => {
       valence: clamp(p.valence),
       arousal: clamp(p.arousal),
       dominance: clamp(p.dominance),
+      reply: clean(p.reply, 200),
+      advice: clean(p.advice, 160),
     };
   } catch {
     return null;
@@ -103,7 +116,7 @@ export const parseEmotion = (raw: string): EmotionResult | null => {
 const callProvider = async (
   conf: { key: string; url: string; model: string },
   text: string,
-): Promise<EmotionResult | null> => {
+): Promise<AIAnalysis | null> => {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10_000);
@@ -120,7 +133,7 @@ const callProvider = async (
           { role: 'user', content: AI_PROMPT + text },
         ],
         temperature: 0.3,
-        max_tokens: 300,
+        max_tokens: 520,
       }),
       signal: ctrl.signal,
     });
@@ -137,7 +150,7 @@ const callProvider = async (
 
 /** AI 分析主入口：GLM → DeepSeek → null（失败一律静默降级）。
  *  注意：provider 在调用时读取 env（而非模块加载时固化），便于测试注入与配置热改。 */
-export const analyzeWithAI = async (text: string): Promise<EmotionResult | null> => {
+export const analyzeWithAI = async (text: string): Promise<AIAnalysis | null> => {
   const glmKey = process.env.GLM_API_KEY || '';
   const deepseekKey = process.env.DEEPSEEK_API_KEY || '';
   const providers = [

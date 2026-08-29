@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useStarStore, type EmotionVector } from '../store/starStore';
 import { analyzeAndMatchStar } from '../utils/emotionAnalyzer';
+import { emotionReplyText } from '../utils/emotionCore';
 import { submitStar } from '../utils/api';
 import { sendShootingStar } from '../utils/live';
 import type { StarData } from '../utils/parseHYG';
@@ -66,6 +67,7 @@ export const LetterModal = () => {
   const [phase, setPhase] = useState<'write' | 'analyzing' | 'result'>('write');
   const [showShare, setShowShare] = useState(false);
   const [crisisMessage, setCrisisMessage] = useState('');
+  const [matchedReply, setMatchedReply] = useState('');
   /** 时间胶囊：0=立即，1/3/10=年数（寄给未来的自己） */
   const [capsuleYears, setCapsuleYears] = useState(0);
   /** 语音写信 */
@@ -120,7 +122,7 @@ export const LetterModal = () => {
 
     try {
       // 优先调用后端 API（情绪分析 + 恒星匹配 + SQLite 落盘）
-      let emotion: EmotionVector;
+      let emotion: EmotionVector & { reply?: string; advice?: string };
       let matched: StarData;
       let savedEmotionId: number | undefined; // 后端 emotions.id（回声上送用）
 
@@ -184,6 +186,8 @@ export const LetterModal = () => {
       setMatchedEmotion(
         `${EMOTION_LABELS[emotion.type] || emotion.type} · 强度 ${emotion.intensity} · 重量 ${emotion.weight}`,
       );
+      // AI 疏导回音：GLM 未给出时用本地共享模板兜底（前后端同一份文案）
+      setMatchedReply(emotion.reply || emotionReplyText(emotion.type));
 
       // 公开信件 → 星海里划过一颗流星（自己立即看到；同时转发给实时频道里的其他人）
       if (capsuleYears === 0) {
@@ -215,6 +219,7 @@ export const LetterModal = () => {
     setError('');
     setMatchedStar(null);
     setMatchedEmotion('');
+    setMatchedReply('');
     setCrisisMessage('');
     setCapsuleYears(0);
     setPhase('write');
@@ -444,6 +449,27 @@ export const LetterModal = () => {
               它距你 {(matchedStar.distance * 3.262).toFixed(1)} 光年
               {matchedStar.spectrum ? ' · 光谱型 ' + matchedStar.spectrum : ''}
             </div>
+            {/* AI 疏导回音：星星替你把话接住了（GLM 共情回应或本地模板兜底） */}
+            {matchedReply && (
+              <div
+                style={{
+                  marginTop: 14,
+                  padding: '12px 14px',
+                  borderRadius: 12,
+                  background: 'linear-gradient(135deg, rgba(110,140,210,0.12), rgba(60,80,140,0.10))',
+                  border: '1px solid rgba(150,190,255,0.20)',
+                  fontSize: 13,
+                  lineHeight: 1.9,
+                  color: '#cfe0ff',
+                  textAlign: 'left',
+                }}
+              >
+                <span style={{ color: '#8fb0e8', marginRight: 6, fontSize: 20, verticalAlign: '-4px' }}>“</span>
+                {matchedReply}
+                <span style={{ color: '#8fb0e8', marginLeft: 6, fontSize: 20, verticalAlign: '-4px' }}>”</span>
+                <div style={{ fontSize: 11, color: '#6a7a90', marginTop: 6 }}>—— 星星的回音</div>
+              </div>
+            )}
             <div className={s.resultActions}>
               <button className={s.resultBtn} onClick={close}>
                 静静注视它

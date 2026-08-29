@@ -60,6 +60,30 @@ describe('parseEmotion - 解析与校验', () => {
   });
 });
 
+describe('parseEmotion - 疏导回音字段（reply/advice）', () => {
+  it('解析合法 JSON 时提取 reply/advice', () => {
+    const r = parseEmotion(
+      '{"type":"regret","temperature":"cold","weight":8,"timeFeel":"past","intensity":9,"valence":2,"arousal":5,"dominance":4,"reply":"那时的遗憾，星星替你收好了。","advice":"今晚给自己留 10 分钟，只做一件开心的事。"}',
+    );
+    expect(r?.reply).toBe('那时的遗憾，星星替你收好了。');
+    expect(r?.advice).toContain('10 分钟');
+  });
+
+  it('reply 类型非法时安全缺省为 undefined（不整体否决）', () => {
+    const r = parseEmotion(
+      '{"type":"hope","temperature":"warm","weight":3,"timeFeel":"future","intensity":7,"valence":8,"arousal":7,"dominance":7,"reply":123}',
+    );
+    expect(r).not.toBeNull();
+    expect((r as { reply?: string }).reply).toBeUndefined();
+  });
+
+  it('无 reply/advice 字段时返回 undefined（与旧行为兼容）', () => {
+    const r = parseEmotion(
+      '{"type":"longing","temperature":"cold","weight":7,"timeFeel":"past","intensity":8,"valence":3,"arousal":4,"dominance":2}',
+    );
+    expect(r?.reply).toBeUndefined();
+  });
+});
 describe('analyzeWithAI - 无 Key 降级', () => {
   afterEach(() => {
     vi.unstubAllEnvs();

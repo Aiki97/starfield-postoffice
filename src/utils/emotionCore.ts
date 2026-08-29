@@ -391,3 +391,16 @@ export const bvToRGB = (bv: number): [number, number, number] => {
   }
   return [r, g, b];
 };
+/** 情绪 → 人性化回音（AI 疏导链路的一部分：GLM 不可用或前端降级时的本地兜底。
+ *  写法遵循项目文案规范：共情、具体、不诊断、不说教，不出现任何医学判定。） */
+const EMOTION_REPLIES: Record<string, string> = {
+  longing: '有些想念不说出口，也会在空气里停留很久。你愿意把它写下来，本身就已经是种勇气。',
+  regret: '那时没说出口的话，今天你已经替自己接住了。遗憾不是终点，是你学会放下的起点。',
+  relief: '能放下，是你对自己最大的温柔。今晚的星星都为你松了一口气。',
+  anxiety: '心里装着太多担心会沉。不妨把最坏的可能写下来看看——看清它，它往往就没那么大。',
+  loneliness: '一个人把夜色看这么久，真的辛苦了。这里的每一颗星星，都在安静地陪着你。',
+  hope: '你的期待比绝望先一步抵达。保持这份相信，明天的你值得被好好对待。',
+};
+
+export const emotionReplyText = (type: EmotionType | string): string =>
+  EMOTION_REPLIES[type] || '星星听见了你写的这些话。它选了你，是想好好陪着你。';
