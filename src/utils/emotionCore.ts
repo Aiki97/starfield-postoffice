@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 星穹邮局 · 情绪分析核心引擎（共享纯函数模块）
  *
  * 本模块只包含无副作用的纯函数与常量：
@@ -38,6 +38,8 @@ export interface StarLike {
   magnitude: number;
   absMagnitude: number;
   distance: number;
+  /** 屏幕/世界坐标（可选：情绪定向选星用） */
+  position?: [number, number, number];
 }
 
 // ============================================================
@@ -307,6 +309,16 @@ export const analyzeEmotionLocal = (text: string): EmotionResult => {
 // ============================================================
 
 /** 情绪类型 → 目标 B-V 色指数（光谱型） */
+/** 情绪 → 屏幕方位（x 右/左，y 上/下；认领星由此分散，不全部挤在中央银河带） */
+export const EMOTION_SKY_DIR: Record<EmotionType, { x: number; y: number }> = {
+  hope: { x: 1, y: 0.9 },        // 右上
+  loneliness: { x: -1, y: -0.9 }, // 左下
+  anxiety: { x: -1, y: 0.9 },    // 左上
+  longing: { x: 1, y: -0.9 },    // 右下
+  regret: { x: 0, y: -1 },       // 下方
+  relief: { x: 0, y: 1 },        // 上方
+};
+
 export const typeToBV: Record<EmotionType, number> = {
   longing: 0.55, regret: 0.75, relief: 0.35,
   anxiety: -0.05, loneliness: 0.95, hope: 0.15,
@@ -327,6 +339,8 @@ export interface MatchTargets {
   targetMag: number;
   targetAbsMag: number;
   targetDist: number;
+  /** 情绪 → 屏幕方位（认领星分散；可选，缺省=不定向） */
+  skyDir?: { x: number; y: number };
 }
 
 /**
@@ -340,6 +354,7 @@ export const buildMatchTargets = (emotion: EmotionResult): MatchTargets => {
     targetMag: 6.5 - emotion.intensity * 0.55,
     targetAbsMag: emotion.weight * 1.2 - 2,
     targetDist: timeToDistance[emotion.timeFeel],
+    skyDir: EMOTION_SKY_DIR[emotion.type],
   };
 };
 
@@ -365,6 +380,49 @@ export const pickBestStar = <T extends StarLike>(stars: T[], targets: MatchTarge
     }
   }
   return best;
+};
+/**
+ * 从候选恒星中选择契合的一颗，但带"分散"：避免所有人都挤到同一颗最亮的星上（会越来越刺眼）。
+ * - 排除最刺眼的几颗（mag < -0.5），控制亮度上限
+ * - 35% 概率在可见星池中随机散布（自然产生黄/紫/蓝等多彩、位置分散的星）
+ * - 65% 概率在前 40 名契合星中做加权随机（契合仍占主导，但同情绪的人会分到不同星）
+ */
+export const pickDistributedStar = <T extends StarLike>(stars: T[], targets: MatchTargets, rng: () => number = Math.random): T | null => {
+  if (stars.length === 0) return null;
+  // 可见星池：排除最亮的几颗（避免刺眼），保留可观察的星
+  const band = stars.filter((s) => s.magnitude >= -0.5 && s.magnitude <= 6.5);
+  const pool = band.length > 0 ? band : stars;
+
+  // 情绪 → 屏幕方位契合度（让不同情绪的信落在星穹不同角落，不再全挤中部银河带）
+  const skyDir = targets.skyDir;
+  const skyScore = (s: StarLike): number => {
+    if (!skyDir || !s.position) return 0; // 无方位要求或星无坐标 → 不加不减
+    const [px, py] = s.position;
+    const len = Math.hypot(px, py) || 1;
+    const nx = px / len, ny = py / len;
+    const dLen = Math.hypot(skyDir.x, skyDir.y) || 1;
+    const dx = skyDir.x / dLen, dy = skyDir.y / dLen;
+    // 点积提升到 [0,1]：越朝目标方位得分越高（0.35 权重融入总分）
+    return Math.max(0, (nx * dx + ny * dy)) * 0.35;
+  };
+
+  // 风景散布：随机给一颗（位置/颜色都自然多样；仍优先情绪方位内的星）
+  if (rng() < 0.35) {
+    return pool[Math.floor(rng() * pool.length)];
+  }
+  // 契合优先：契合度得分 - 方位加成 = 综合分（名次越靠前权重越高，但不垄断）
+  const scored = pool.map((s) => ({ s, score: starMatchScore(s, targets) - skyScore(s) }));
+  scored.sort((a, b) => a.score - b.score);
+  const K = Math.min(40, scored.length);
+  const top = scored.slice(0, K);
+  const weights = top.map((_, i) => 1 / Math.pow(1 + i, 1.3));
+  const total = weights.reduce((a, b) => a + b, 0);
+  let r = rng() * total;
+  for (let i = 0; i < top.length; i++) {
+    r -= weights[i];
+    if (r <= 0) return top[i].s;
+  }
+  return top[top.length - 1].s;
 };
 
 // ============================================================

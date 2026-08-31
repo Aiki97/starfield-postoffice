@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 星穹邮局 · 本地后端服务器（数据层已抽象到 server/db.ts）
  *
  * 数据持久化双模式（MYSQL_ENABLED 切换）：
@@ -11,6 +11,7 @@
  * - 静态托管 dist/（前端）
  */
 
+import crypto from 'crypto';
 import express from 'express';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
@@ -31,7 +32,7 @@ import { securityHeaders, adminGuard, getSecurityStatus } from './server/securit
 import {
   analyzeEmotionLocal,
   buildMatchTargets,
-  pickBestStar,
+  pickDistributedStar,
   emotionReplyText,
   type EmotionResult,
 } from './src/utils/emotionCore';
@@ -39,6 +40,7 @@ import { analyzeWithAI, AI_STATUS, type AIAnalysis } from './server/aiAnalyze';
 import { detectCrisis } from './server/crisis';
 import { ensureCareGuidance } from './server/careGuidance';
 import { computeMoodTrend, type EmotionRecord } from './server/emotionalTrend';
+import { consult, type ConsultContext } from './server/consult';
 
 // 本地开发：加载 .env（Node ≥20.12 原生支持；生产环境由平台注入环境变量，无 .env 时静默跳过）
 try {
@@ -67,6 +69,8 @@ const DEFAULT_ALLOWED_ORIGINS = [
   'https://gxniuma.cn',
   /^https:\/\/[\w-]+\.lingguang\.app$/,
   /^https?:\/\/[\w-]*lingguangcontent\.com$/,
+  /^https:\/\/[\w-]+\.sh\.run\.tcloudbase\.com$/,
+  /^https:\/\/[\w-]+\.tcloudbase\.com$/,
 ];
 const EXTRA_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
@@ -117,6 +121,9 @@ export const CRISIS_MESSAGE = [
 
 const app = express();
 app.disable('x-powered-by');
+// 反向代理后启用 trust proxy：云托管/nginx 会注入 X-Forwarded-For，
+// 不设置会让 express-rate-limit 抛 ERR_ERL_UNEXPECTED_X_FORWARDED_FOR
+app.set('trust proxy', 1);
 app.use(securityHeaders);
 app.use(cors({
   origin: (origin, cb) => {
@@ -184,6 +191,8 @@ const SCHEMA_SQLITE = `
     arousal       INTEGER NOT NULL DEFAULT 5,
     dominance     INTEGER NOT NULL DEFAULT 5,
     is_public     INTEGER NOT NULL DEFAULT 1,
+    match_note    TEXT,
+    comfort       TEXT,
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_emotions_user ON emotions (user_id);
@@ -265,6 +274,8 @@ const SCHEMA_MYSQL = `
     arousal       INT NOT NULL DEFAULT 5,
     dominance     INT NOT NULL DEFAULT 5,
     is_public     TINYINT NOT NULL DEFAULT 1,
+    match_note    TEXT,
+    comfort       TEXT,
     created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     KEY idx_emotions_user (user_id),
     KEY idx_emotions_public (is_public, created_at)
@@ -323,6 +334,8 @@ const initDB = async () => {
     try { await db.execMulti('ALTER TABLE emotions ADD COLUMN valence INTEGER NOT NULL DEFAULT 5'); } catch { /* 已存在 */ }
     try { await db.execMulti('ALTER TABLE emotions ADD COLUMN arousal INTEGER NOT NULL DEFAULT 5'); } catch { /* 已存在 */ }
     try { await db.execMulti('ALTER TABLE emotions ADD COLUMN dominance INTEGER NOT NULL DEFAULT 5'); } catch { /* 已存在 */ }
+    try { await db.execMulti('ALTER TABLE emotions ADD COLUMN match_note TEXT'); } catch { /* 已存在 */ }
+    try { await db.execMulti('ALTER TABLE emotions ADD COLUMN comfort TEXT'); } catch { /* 已存在 */ }
   }
 
   const count = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM star_index');
@@ -436,17 +449,134 @@ const matchStarInDB = async (emotion: EmotionResult) => {
     return db.queryOne<Record<string, unknown>>(`SELECT * FROM star_index ORDER BY ${randFn} LIMIT 1`);
   }
 
-  const best = pickBestStar(
+  const best = pickDistributedStar(
     stars.map((s) => ({
       _raw: s,
       bv: (s.bv as number) || 0.5,
       magnitude: s.magnitude as number,
       absMagnitude: (s.abs_mag as number) || 5,
       distance: (s.distance as number) || 0,
+      // 情绪 → 屏幕方位选星：把真实坐标带给匹配器（x=右/左，y=上/下）
+      position: [Number(s.x) || 0, Number(s.y) || 0, Number(s.z) || 0] as [number, number, number],
     })),
     targets,
   );
   return best ? (best as unknown as { _raw: Record<string, unknown> })._raw : null;
+};
+
+// ============================================================
+// AI 匹配专属片段兜底（GLM 不可用/未给出时，用真实星参数个性化生成，不空转不停机）
+// ============================================================
+const EMOTION_NOTE_LABEL: Record<string, string> = {
+  hope: '希望', loneliness: '孤独', anxiety: '焦虑', longing: '思念', regret: '遗憾', relief: '释然',
+};
+const skyLabelOf = (type: string): string => {
+  const m: Record<string, string> = { hope: '右上', loneliness: '左下', anxiety: '左上', longing: '右下', regret: '下方', relief: '上方' };
+  return m[type] || '夜空';
+};
+const fallbackMatchNote = (emotion: EmotionResult, star: Record<string, unknown>): string => {
+  const label = EMOTION_NOTE_LABEL[emotion.type] || '这';
+  const dist = Number(star.distance) > 0 ? Math.round(Number(star.distance) * 3.2616) : null; // pc → 光年
+  const mag = Number(star.magnitude);
+  const bright = mag <= 2 ? '很亮' : mag <= 4 ? '明亮' : mag <= 6 ? '闪烁着微光' : '在夜色里安静亮着';
+  const where = skyLabelOf(emotion.type);
+  return dist ? `它是一颗${bright}的星，距离你约 ${dist} 光年，恰好悬在你的${where}方向。${label}的心绪，在这颗星上找到了落点。` : `它是一颗${bright}的星，恰好悬在你的${where}方向。${label}的心绪，在这颗星上找到了落点。`;
+};
+const fallbackComfort = (emotion: EmotionResult, _star: Record<string, unknown>): string => {
+  return emotionReplyText(emotion.type);
+};
+// ============================================================
+// 演示数据自动播种（SEED_DEMO=1 且 emotions 表为空时执行一次）
+// 目的：重部署/换环境后看板与星穹不冷场（零成本，不依赖存储卷）
+// 数据：6 封不同情绪公开信（本地引擎分析，不走 GLM）+ 2 条 PHQ-9 + 3 条真人反馈 + 3 条咨询事件（含 1 危机）+ 4 条回声
+// 幂等：仅当库为空时播种；正式运营关闭 SEED_DEMO 即可
+// ============================================================
+const DEMO_LETTERS = [
+  { content: '凌晨三点，我又想起你了。一个人在这个城市，连想说话的人都没有。', days: 6 },
+  { content: '终于把憋了很久的话说出来了，整个人都轻了很多，谢谢那天的自己。', days: 5 },
+  { content: '明天就要答辩了，其实我很紧张，怕自己搞砸，但我一定会努力准备的。', days: 2 },
+  { content: '如果能重来一次，我会把那些没说出口的话说完，而不是一直遗憾。', days: 1 },
+  { content: '我相信一切都会慢慢变好的，明天会是新的一天。', days: 0 },
+  { content: '书架里夹着我们一起看过的电影票，日子过去很久了，可我还是会想起那个晚上。', days: 0 },
+];
+
+/** 免费持久化：整库快照恢复（清空业务表后按依赖顺序重建） */
+const BUSINESS_TABLES = ['emotions', 'echoes', 'reports', 'telemetry', 'phq9_scores', 'feedback'];
+const restoreSnapshot = async (tables: Record<string, unknown[]>): Promise<void> => {
+  // 先清空（按外键依赖反向删）
+  const delOrder = ['echoes', 'reports', 'feedback', 'phq9_scores', 'telemetry', 'emotions'];
+  for (const t of delOrder) {
+    try { await db.run(`DELETE FROM ${t}`); } catch { /* 表可能不存在 */ }
+  }
+  const insOrder = ['emotions', 'echoes', 'reports', 'telemetry', 'phq9_scores', 'feedback'];
+  for (const t of insOrder) {
+    const rows = tables[t];
+    if (!rows || rows.length === 0) continue;
+    const first = rows[0];
+    const cols = Object.keys(first).filter((k) => k !== 'id'); // id 自增，让 DB 重新分配
+    if (cols.length === 0) continue;
+    const ph = cols.map(() => '?').join(',');
+    const sql = `INSERT INTO ${t} (${cols.join(',')}) VALUES (${ph})`;
+    for (const r of rows) {
+      await db.run(sql, cols.map((col) => (r as Record<string, unknown>)[col] ?? null));
+    }
+  }
+  await db.saveNow();
+};
+
+const seedDemoData = async () => {
+  console.log(`   📦 播种检查：SEED_DEMO=${process.env.SEED_DEMO === '1' ? '1（已启用）' : `'${process.env.SEED_DEMO || '(未设置)'}'（未启用）`}`);
+  if (process.env.SEED_DEMO !== '1') return;
+  const cnt = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM emotions');
+  if ((cnt?.cnt ?? 0) > 0) {
+    console.log('   📦 演示数据库已有数据，跳过播种');
+    return;
+  }
+  console.log('   📦 SEED_DEMO=1：正在生成演示数据…');
+
+  const now = Date.now();
+  for (let i = 0; i < DEMO_LETTERS.length; i++) {
+    const item = DEMO_LETTERS[i];
+    const emotion = analyzeEmotionLocal(item.content);
+    const star = await matchStarInDB(emotion);
+    if (!star) continue;
+    const storedContent = shouldEncrypt() ? encryptContent(item.content) : item.content;
+    const createdAt = new Date(now - item.days * 86400000 - i * 3600000).toISOString();
+    await db.run('INSERT INTO emotions (user_id, star_id, content, emotion_type, temperature, weight, time_feel, intensity, valence, arousal, dominance, is_public, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ['demo-user-' + (i + 1), star.id as number, storedContent, emotion.type, emotion.temperature, emotion.weight, emotion.timeFeel, emotion.intensity, emotion.valence, emotion.arousal, emotion.dominance, 1, createdAt]);
+  }
+
+  // PHQ-9：两条（先中重度后轻度，趋势向好）
+  await db.run('INSERT INTO phq9_scores (user_id, total, level, self_harm, created_at) VALUES (?, ?, ?, ?, ?)', ['demo-user-1', 12, 'moderate', 0, new Date(now - 3 * 86400000).toISOString()]);
+  await db.run('INSERT INTO phq9_scores (user_id, total, level, self_harm, created_at) VALUES (?, ?, ?, ?, ?)', ['demo-user-1', 8, 'mild', 0, new Date(now - 1 * 86400000).toISOString()]);
+
+  // 真人反馈：写后 > 写前（看板"感觉变好"有数据）
+  await db.run('INSERT INTO feedback (user_id, mood_before, mood_after, comment, created_at) VALUES (?, ?, ?, ?, ?)', ['demo-user-1', 3, 6, '写完像卸下了块石头', new Date(now - 5 * 86400000).toISOString()]);
+  await db.run('INSERT INTO feedback (user_id, mood_before, mood_after, comment, created_at) VALUES (?, ?, ?, ?, ?)', ['demo-user-2', 4, 7, '被星星读懂了的感觉', new Date(now - 3 * 86400000).toISOString()]);
+  await db.run('INSERT INTO feedback (user_id, mood_before, mood_after, comment, created_at) VALUES (?, ?, ?, ?, ?)', ['demo-user-3', 5, 8, '认领了一颗自己的星星', new Date(now - 1 * 86400000).toISOString()]);
+
+  // 咨询事件（匿名打点：2 条正常 + 1 条危机）
+  const evts = [
+    ['demo-user-1', 'consult_message', 5],
+    ['demo-user-1', 'consult_message', 2],
+    ['demo-user-1', 'consult_crisis', 1],
+  ] as const;
+  for (const [uid, evt, dh] of evts) {
+    await db.run('INSERT INTO telemetry (event, uid_hash, meta, created_at) VALUES (?, ?, ?, ?)', [evt, uid, '{}', new Date(now - dh * 3600000).toISOString()]).catch(() => {});
+  }
+
+  // 回声：挂在前 4 封信上
+  const echoRows = await db.queryAll<{ id: number }>('SELECT id FROM emotions ORDER BY id LIMIT 4');
+  const echoList = [
+    ['demo-user-2', 'same'],
+    ['demo-user-3', 'understand'],
+    ['demo-user-4', 'better'],
+    ['demo-user-5', 'cheer'],
+  ] as const;
+  for (let k = 0; k < echoRows.length && k < echoList.length; k++) {
+    await db.run('INSERT INTO echoes (emotion_id, user_id, echo_type, created_at) VALUES (?, ?, ?, ?)', [echoRows[k].id, echoList[k][0], echoList[k][1], new Date(now - 2 * 3600000).toISOString()]);
+  }
+
+  console.log('   ✅ 演示数据已生成：6 封信 / 2 条 PHQ-9 / 3 条反馈 / 3 条咨询事件 / 4 条回声');
 };
 
 // ============================================================
@@ -490,6 +620,7 @@ app.get('/api/public-stars', async (_req, res) => {
       SELECT
         e.id, e.content, e.emotion_type, e.temperature, e.weight, e.time_feel, e.intensity,
         e.valence, e.arousal, e.dominance,
+        e.match_note, e.comfort,
         e.star_id, e.created_at,
         s.ra, s.${starCol()}, s.distance, s.magnitude, s.abs_mag, s.bv, s.spectrum,
         s.x, s.y, s.z, s.color_r, s.color_g, s.color_b,
@@ -553,10 +684,14 @@ app.post('/api/stars/submit', submitLimiter, async (req, res) => {
     // 隐私强化：内容加密后入库（ENCRYPT_KEY 配置时；危机检测已在加密前完成）
     const storedContent = shouldEncrypt() ? encryptContent(content) : content;
 
+    // AI 专属片段：为什么是这颗星 + 专属治愈絮语（GLM 未给时用真实星参数兜底，绝不停机）
+    const matchNote = (emotion as AIAnalysis).matchNote || fallbackMatchNote(emotion, star);
+    const comfort = (emotion as AIAnalysis).comfort || fallbackComfort(emotion, star);
+
     const lastId = await db.run(
-      `INSERT INTO emotions (user_id, star_id, content, emotion_type, temperature, weight, time_feel, intensity, valence, arousal, dominance, is_public)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [userId, star.id as number, storedContent, emotion.type, emotion.temperature, emotion.weight, emotion.timeFeel, emotion.intensity, emotion.valence, emotion.arousal, emotion.dominance, isPublic === false ? 0 : 1]
+      `INSERT INTO emotions (user_id, star_id, content, emotion_type, temperature, weight, time_feel, intensity, valence, arousal, dominance, is_public, match_note, comfort)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [userId, star.id as number, storedContent, emotion.type, emotion.temperature, emotion.weight, emotion.timeFeel, emotion.intensity, emotion.valence, emotion.arousal, emotion.dominance, isPublic === false ? 0 : 1, matchNote ?? null, comfort ?? null]
     );
 
     // 公开信件 → 实时频道广播"新信件流星"
@@ -573,6 +708,8 @@ app.post('/api/stars/submit', submitLimiter, async (req, res) => {
       success: true,
       id: lastId,
       emotion,
+      matchNote,
+      comfort,
       crisis: crisis ? { triggered: true, message: CRISIS_MESSAGE } : undefined,
       star: {
         id: star.id,
@@ -603,6 +740,7 @@ app.get('/api/my/stars', async (req, res) => {
       SELECT
         e.id, e.content, e.emotion_type, e.temperature, e.weight, e.time_feel, e.intensity,
         e.valence, e.arousal, e.dominance,
+        e.match_note, e.comfort,
         e.star_id, e.is_public, e.created_at,
         s.ra, s.${starCol()}, s.distance, s.magnitude, s.abs_mag, s.bv, s.spectrum,
         s.x, s.y, s.z, s.color_r, s.color_g, s.color_b,
@@ -722,6 +860,71 @@ app.get('/api/my/phq9', async (req, res) => {
     res.status(500).json({ error: '服务器内部错误' });
   }
 });
+// 3.8 POST /api/consult —— 线上智能咨询对话（附件5「心理健康智能服务类」三大能力之一）
+const consultLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: '咨询发送过于频繁，请稍后再试' },
+});
+app.post('/api/consult', consultLimiter, async (req, res) => {
+  try {
+    const { userId, message, history } = req.body;
+    if (!userId || typeof message !== 'string' || !message.trim()) {
+      return res.status(400).json({ error: '缺少 userId 或 message' });
+    }
+    if (message.length > 500) {
+      return res.status(400).json({ error: '消息过长（最多 500 字）' });
+    }
+
+    // 注入该用户的 PHQ-9 最近一次自评 + 情绪趋势作为咨询上下文（对话内容本身不落库，边界清晰）
+    const phqRow = await db.queryOne<{ total: number; level: string; self_harm: number }>(
+      'SELECT total, level, self_harm FROM phq9_scores WHERE user_id = ? ORDER BY created_at DESC LIMIT 1',
+      [userId],
+    );
+    const trendRows = await db.queryAll<EmotionRecord>(
+      'SELECT valence, weight, intensity, emotion_type, created_at FROM emotions WHERE user_id = ? ORDER BY created_at DESC LIMIT 10',
+      [userId],
+    );
+    const trend = computeMoodTrend(trendRows as unknown as EmotionRecord[]);
+    const context: ConsultContext = {
+      latestPhq9: phqRow
+        ? { total: phqRow.total, level: phqRow.level, selfHarm: phqRow.self_harm === 1 }
+        : undefined,
+      moodTrend:
+        trend.level === 'none'
+          ? undefined
+          : { level: trend.level, avgValence: trend.avgValence, lastType: trend.lastType },
+    };
+
+    const cleanHistory = Array.isArray(history)
+      ? history
+          .filter(
+            (h: { role?: string; content?: unknown }) =>
+              h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string',
+          )
+          .slice(-6)
+          .map((h) => ({ role: h.role as 'user' | 'assistant', content: (h.content as string).slice(0, 300) }))
+      : [];
+
+    const result = await consult(message.trim(), context, cleanHistory);
+
+    // 匿名打点：咨询使用量 → 管理看板同步可见（只记事件与次数，不保存任何对话内容）
+    const consultUid = crypto.createHash('sha256').update(String(userId)).digest('hex').slice(0, 32);
+    const consultTs = new Date().toISOString();
+    db.run('INSERT INTO telemetry (event, uid_hash, meta, created_at) VALUES (?, ?, ?, ?)', ['consult_message', consultUid, '{}', consultTs]).catch(() => {});
+    if (result.crisis) {
+      db.run('INSERT INTO telemetry (event, uid_hash, meta, created_at) VALUES (?, ?, ?, ?)', ['consult_crisis', consultUid, '{}', consultTs]).catch(() => {});
+    }
+
+    res.json(result);
+  } catch (e) {
+    console.error('咨询对话失败:', e);
+    res.status(500).json({ error: '服务器内部错误' });
+  }
+});
+
 // 4. POST /api/echoes
 app.post('/api/echoes', echoLimiter, async (req, res) => {
   try {
@@ -874,6 +1077,15 @@ app.get('/api/analytics/summary', adminGuard, async (req, res) => {
         ? Number((feedbackRows.reduce((sum, r) => sum + (r.mood_after - r.mood_before), 0) / feedbackRows.length).toFixed(2))
         : null,
     };
+    // 线上智能咨询聚合（匿名事件计数，不含任何内容）
+    const consultMsgCnt = await db.queryOne<{ cnt: number }>("SELECT COUNT(*) as cnt FROM telemetry WHERE event = 'consult_message'");
+    const consultUserCnt = await db.queryOne<{ cnt: number }>("SELECT COUNT(DISTINCT uid_hash) as cnt FROM telemetry WHERE event = 'consult_message'");
+    const consultCrisisCnt = await db.queryOne<{ cnt: number }>("SELECT COUNT(*) as cnt FROM telemetry WHERE event = 'consult_crisis'");
+    const consultStats = {
+      messages: consultMsgCnt?.cnt ?? 0,
+      users: consultUserCnt?.cnt ?? 0,
+      crisisSignals: consultCrisisCnt?.cnt ?? 0,
+    };
 
     res.json({
       generatedAt: new Date().toISOString(),
@@ -889,6 +1101,7 @@ app.get('/api/analytics/summary', adminGuard, async (req, res) => {
       topFeatures,
       phq9,
       feedback,
+      consult: consultStats,
       note: '本统计仅含行为元数据，不包含任何信件内容；内容已' + (shouldEncrypt() ? 'AES-256-GCM 加密存储' : '明文存储（建议生产配置 ENCRYPT_KEY）'),
     });
   } catch (e) {
@@ -914,6 +1127,42 @@ app.get('/api/analytics/export', adminGuard, async (req, res) => {
   } catch (e) {
     console.error('导出失败:', e);
     res.status(500).json({ error: '导出失败' });
+  }
+});
+
+// 4.8.1 管理端整库快照下载（免费持久化：重部署前导出，随包带出）
+app.get('/api/analytics/backup', adminGuard, async (_req, res) => {
+  try {
+    const tables = ['emotions', 'echoes', 'reports', 'telemetry', 'phq9_scores', 'feedback'];
+    const out: Record<string, unknown[]> = {};
+    for (const t of tables) {
+      out[t] = await db.queryAll(`SELECT * FROM ${t} ORDER BY id`);
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="starfield-backup.json"');
+    res.send(JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), tables: out }));
+    console.log('💾 [backup] 管理端导出整库快照');
+  } catch (e) {
+    console.error('备份失败:', e);
+    res.status(500).json({ error: '备份失败' });
+  }
+});
+
+// 4.8.2 管理端整库快照恢复（免费持久化：重部署后上传恢复）
+app.post('/api/analytics/restore', adminGuard, async (req, res) => {
+  try {
+    const body = (req.body || {}) as { tables?: Record<string, unknown[]> };
+    const tables = body.tables;
+    if (!tables || typeof tables !== 'object') {
+      res.status(400).json({ error: '无效备份文件' });
+      return;
+    }
+    await restoreSnapshot(tables);
+    res.json({ ok: true });
+    console.log('💾 [restore] 管理端整库恢复完成');
+  } catch (e) {
+    console.error('恢复失败:', e);
+    res.status(500).json({ error: '恢复失败' });
   }
 });
 
@@ -1050,8 +1299,28 @@ const setupProjectionRelay = (server: ReturnType<typeof createServer>) => {
 // 启动
 // ============================================================
 
-initDB().then(() => {
+initDB().then(async () => {
   const server = createServer(app);
+
+  // 演示数据自动播种（SEED_DEMO=1 且库为空）：重部署后看板与星穹不冷场
+  // 免费持久化：若部署包内携带 data/seed-db.json（上次导出的快照），先恢复再播种
+  try {
+    const snapshotPath = path.join(__dirname, 'data', 'seed-db.json');
+    if (existsSync(snapshotPath)) {
+      const snap = JSON.parse(readFileSync(snapshotPath, 'utf8'));
+      const hasEmotions = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM emotions');
+      if (snap?.tables && hasEmotions && (hasEmotions.cnt ?? 0) === 0) {
+        await restoreSnapshot(snap.tables);
+        console.log('📦 [persist] 已从部署包快照恢复历史数据（免费持久化）');
+      } else {
+        console.log('📦 [persist] 有快照但库非空/无效，跳过恢复');
+      }
+    }
+  } catch (e) {
+    console.error('恢复部署包快照失败（继续正常启动）:', e);
+  }
+
+  await seedDemoData();
   setupProjectionRelay(server);
   setupLiveRelay(server);
 

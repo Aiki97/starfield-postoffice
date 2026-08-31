@@ -1,12 +1,28 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
-import { readFileSync, copyFileSync, existsSync, readdirSync, statSync } from 'fs'
+import { readFileSync, copyFileSync, existsSync, readdirSync, statSync, realpathSync } from 'fs'
 import { resolve, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import { createRequire } from 'module'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const require = createRequire(import.meta.url)
+
+// 项目根目录使用真实路径（realpath）。
+// 本机桌面目录是指向 E 盘的 junction：process.cwd() 返回 C:\…\星穹邮局 的 junction 拼写，
+// 而 vite/rollup 的模块 id 来自 fs.realpath 的 E:\… 真实路径，两者不一致会导致
+// html 内联 CSS 代理缓存键错位，构建报 "No matching HTML proxy module found"。
+// 统一以真实路径为 root，可消除该不一致。
+const PROJECT_ROOT = realpathSync(process.cwd())
+
+// 关键：仅在 vite build 时把进程 cwd 切到真实路径。
+// rollup 会用 process.cwd() 解析相对 input（'index.html'），若 cwd 仍是 junction 拼写
+// （C:\Users\1\Desktop\星穹邮局），则入口模块 id 为 C: 形式，而 vite 加载模块时
+// 路径被 realpath 归一化为 E: 形式，导致 html 内联 CSS 代理的缓存键前后不一致。
+// dev 模式路径由 vite 内部统一归一化，不切换也无碍（切换反而会干扰依赖预构建）。
+if (process.argv.includes('build')) {
+  process.chdir(PROJECT_ROOT)
+}
 
 // 自定义插件：替换 Three.js 中未使用的 AudioContext 引用
 // 灵光平台禁止原生 AudioContext，但我们的应用不使用音频功能
@@ -104,6 +120,7 @@ function copyWasmFiles() {
 }
 
 export default defineConfig({
+  root: PROJECT_ROOT,
   plugins: [react(), patchMediaPipeFetch(), replaceAudioContext(), copyWasmFiles()],
   base: '',
   build: {

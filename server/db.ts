@@ -8,6 +8,8 @@
  * 切换方式：环境变量 MYSQL_ENABLED=true 时使用 MySQL，
  * 连接信息取自 MYSQL_HOST / MYSQL_PORT / MYSQL_USER / MYSQL_PASSWORD / MYSQL_DATABASE。
  *
+ * SQLite 持久化：SQLITE_PATH 环境变量可覆盖数据库文件路径（容器挂载持久卷场景）。
+ *
  * 接口约定：
  * - queryAll<T>(sql, params)   → T[]
  * - queryOne<T>(sql, params)   → T | undefined
@@ -24,7 +26,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = path.join(__dirname, '..', 'star_post.db');
+const DB_PATH = process.env.SQLITE_PATH || path.join(__dirname, '..', 'star_post.db');
 
 export interface DbAdapter {
   init(): Promise<void>;

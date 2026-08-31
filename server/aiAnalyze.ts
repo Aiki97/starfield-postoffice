@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 星穹邮局 · AI 情绪分析统一入口
  *
  * 链路：GLM（智谱，默认 GLM-4-Flash 免费模型）→ DeepSeek → 返回 null（调用方降级本地规则引擎）。
@@ -42,7 +42,9 @@ export const AI_PROMPT = `你是一个细腻的中文情绪分析专家。请设
   "arousal": 1-10,
   "dominance": 1-10,
   "reply": "写给这位写信人的一段共情回应（1-3 句）",
-  "advice": "一条可立即执行的自我关怀小建议（一句话）"
+  "advice": "一条可立即执行的自我关怀小建议（一句话）",
+  "matchNote": "为什么选这颗星给 TA（40-70字）：结合写信人的具体情绪与心境，说明这恒星的颜色/温度/距离如何呼应 TA——像一颗恰好在最合适位置亮着的星，绝不空洞套话",
+  "comfort": "一段专属治愈絮语（2-3 句）：承接 TA 的心事，温柔具体，不鸡汤不说教，让 TA 觉得这颗星是真的懂 TA 的"
 }
 
 字段含义：
@@ -56,6 +58,8 @@ export const AI_PROMPT = `你是一个细腻的中文情绪分析专家。请设
 - dominance: 支配感（失控↔掌控），1=完全失控/无力，10=完全掌控
 - reply: 直接写给写信人的情感回应——1-3 句，共情且具体（可回应信中细节），不诊断、不说教、不给空洞安慰，不逐字复述原文
 - advice: 一条具体、可执行、语气温暖的自我关怀小建议（一句话）
+- matchNote: 我为什么把这一颗星交给 TA（40-70 字，结合信的内容与情绪，说清星与人的呼应；不用任何天文术语堆砌，而是讲“它像 TA 此刻的哪一面”）
+- comfort: 我给 TA 的专属治愈絮语（2-3 句，承接 TA 具体的心事，不写万金油句子如“你会好起来的”）
 
 重要原则（疏导边界，请始终遵守）：
 - 若文字流露出极度痛苦、绝望、自伤或轻生倾向：reply 必须首先稳稳接住这份痛苦，承认它是真实存在的，语气温柔而不轻飘，不否定感受、不说教、不强行乐观；随后在 reply 末尾轻轻提醒——这类感受值得被认真对待，可以寻求专业心理援助（如拨打 24 小时心理援助热线 12356）。绝不代替医疗建议，绝不诊断。
@@ -76,7 +80,7 @@ export const AI_STATUS = {
 };
 
 /** 从模型输出中提取并校验情绪 JSON（任一字段非法即判失败，走降级）。导出供单测 */
-export type AIAnalysis = EmotionResult & { reply?: string; advice?: string };
+export type AIAnalysis = EmotionResult & { reply?: string; advice?: string; matchNote?: string; comfort?: string };
 
 export const parseEmotion = (raw: string): AIAnalysis | null => {
   const matched = raw.match(/\{[\s\S]*\}/);
@@ -112,6 +116,8 @@ export const parseEmotion = (raw: string): AIAnalysis | null => {
       dominance: clamp(p.dominance),
       reply: clean(p.reply, 200),
       advice: clean(p.advice, 160),
+      matchNote: clean(p.matchNote, 160),
+      comfort: clean(p.comfort, 240),
     };
   } catch {
     return null;

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 星穹邮局 · 腾讯云部署包（优化升级版）
  *
  * 产出：tencent_deploy/星穹邮局-腾讯云部署.zip
@@ -60,6 +60,7 @@ const PKG = {
     cors: '^2.8.5',
     express: '^4.21.0',
     'express-rate-limit': '^8.6.2',
+    mysql2: '^3.11.0',
     'sql.js': '^1.10.3',
     tsx: '^4.23.0',
     typescript: '^5.2.2',
@@ -92,6 +93,9 @@ COPY src/utils/emotionCore.ts ./src/utils/emotionCore.ts
 
 # 星表数据（不随前端静态资源暴露）
 COPY server-data/ ./server-data/
+
+# 免费持久化快照（上次导出的业务数据，启动时自动恢复；无快照则该目录为空）
+COPY data/ ./data/
 
 # 暴露端口（云托管默认 80，可用 PORT 环境变量覆盖）
 EXPOSE 80
@@ -360,6 +364,7 @@ const DEPLOY_DOC = `# 星穹邮局 · 腾讯云部署说明（优化升级版）
 | server.ts | 后端：Express + sql.js + WebSocket 中继 + DeepSeek 可选升级 + 安全加固 |
 | src/utils/emotionCore.ts | 前后端共享的情绪分析引擎 |
 | server-data/ | HYG 真实星表（8 万+ 颗恒星，不随静态资源暴露） |
+| data/seed-db.json | 业务数据快照（心情信/回声/统计等），启动时自动恢复历史数据 |
 | server/ | 后端模块（db / security / sensitive / telemetry） |
 | package.json | 精简运行时依赖 |
 | Dockerfile | 预构建式容器镜像（装依赖快） |
@@ -367,6 +372,13 @@ const DEPLOY_DOC = `# 星穹邮局 · 腾讯云部署说明（优化升级版）
 | deploy.sh | CVM 一键部署脚本 |
 | nginx/starfield.conf | nginx 站点配置（含 /api、/ws） |
 | starfield.service | systemd 服务单元 |
+
+## 数据持久化（免费方案）
+
+零成本持久化：部署包内置 data/seed-db.json 业务快照，容器启动时若数据库为空会自动恢复历史数据（重部署数据不丢）。
+定期在管理端导出整库快照（/api/analytics/backup）并替换包内快照即可持续备份。
+有预算后可换用云托管持久卷或 MySQL（MYSQL_ENABLED=true）实现实时持久化。
+
 
 ---
 
@@ -425,6 +437,15 @@ mkdirSync(join(DEPLOY, 'nginx'), { recursive: true });
 
 copyDir(join(ROOT, 'dist'), join(DEPLOY, 'dist'));
 copyDir(join(ROOT, 'server-data'), join(DEPLOY, 'server-data'));
+// 免费持久化快照：data/seed-db.json 存在则随包带上（重部署自动恢复历史数据）
+mkdirSync(join(DEPLOY, 'data'), { recursive: true });
+const snapshotSrc = join(ROOT, 'data', 'seed-db.json');
+if (existsSync(snapshotSrc)) {
+  copyFileSync(snapshotSrc, join(DEPLOY, 'data', 'seed-db.json'));
+  console.log('📦 [persist] 已复制数据快照 data/seed-db.json → 部署包');
+} else {
+  console.warn('⚠️ [persist] 未找到 data/seed-db.json，部署包将不含历史数据（启动后为空库）');
+}
 // 后端模块（server.ts 运行时依赖：db/security/sensitive/telemetry）
 copyDir(join(ROOT, 'server'), join(DEPLOY, 'server'));
 mkdirSync(join(DEPLOY, 'src', 'utils'), { recursive: true });
