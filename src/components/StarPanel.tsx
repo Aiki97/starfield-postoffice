@@ -5,7 +5,7 @@
  * - selectedLetter：自己的信件（回声上送 emotionId）
  * - publicStar：他人的公开信件（匿名展示 content + 回声）
  */
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { useStarStore, ECHO_LABELS, type StarLetter, type PublicStar, type EchoType } from '../store/starStore';
 import type { StarData } from '../utils/parseHYG';
 import { matchStarKnowledgeWithDist } from '../data/starKnowledge';
@@ -56,12 +56,14 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
 
   // 星光档案：真实恒星知识匹配（星座/神话/中国星宿/诗词）
   const knowledge = matchStarKnowledgeWithDist(star.ra, star.dec);
-  // 查看知识卡埋点（只带星名，一次）
+  // 查看知识卡埋点（只带星名，一次；副作用放 useEffect，避免 StrictMode 双渲染重复上报）
   const knowledgeTracked = useRef<string | null>(null);
-  if (knowledge && knowledgeTracked.current !== knowledge.knowledge.name) {
-    knowledgeTracked.current = knowledge.knowledge.name;
-    track('knowledge_viewed', { starName: knowledge.knowledge.name });
-  }
+  useEffect(() => {
+    if (knowledge && knowledgeTracked.current !== knowledge.knowledge.name) {
+      knowledgeTracked.current = knowledge.knowledge.name;
+      track('knowledge_viewed', { starName: knowledge.knowledge.name });
+    }
+  }, [knowledge]);
 
   return (
     <div className={s.starPanel}>

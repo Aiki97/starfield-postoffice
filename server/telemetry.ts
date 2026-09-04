@@ -27,17 +27,25 @@ import crypto from 'crypto';
 
 /**
  * 加密文本：encrypt:<iv-hex>:<tag-hex>:<cipher-hex>
- * ENCRYPT_KEY 需为 64 位 hex（32 字节）或 32 字符 base64
+ * ENCRYPT_KEY 需为 64 位 hex（32 字节）或解码后 32 字节的 base64
  */
+let keyWarned = false;
 export const getEncryptKey = (): Buffer | null => {
   const raw = process.env.ENCRYPT_KEY || '';
   if (!raw) return null;
   try {
     if (/^[0-9a-fA-F]{64}$/.test(raw)) return Buffer.from(raw, 'hex');
-    return Buffer.from(raw, 'base64');
+    const b64 = Buffer.from(raw, 'base64');
+    // base64 分支必须校验解码长度：错长度的 key 会让 createCipheriv 在每次写信时抛异常
+    if (b64.length === 32) return b64;
   } catch {
-    return null;
+    /* fallthrough */
   }
+  if (!keyWarned) {
+    keyWarned = true;
+    console.error('❌ [security] ENCRYPT_KEY 格式无效（需 64 位 hex 或 32 字节 base64），已回退明文存储');
+  }
+  return null;
 };
 
 /** 内容是否应加密存储 */

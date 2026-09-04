@@ -19,6 +19,8 @@ import { readFileSync, existsSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer } from 'http';
+import type { IncomingMessage } from 'http';
+import type { Duplex } from 'stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createDb, type UnifiedDb } from './server/db';
 import { checkContent } from './server/sensitive';
@@ -99,12 +101,6 @@ const isSpamContent = (text: string): boolean => {
   if (urls.length >= 2 || urlChars > t.length * 0.4) return true;
   return false;
 };
-
-const CRISIS_KEYWORDS = [
-  '自杀', '不想活', '活不下去', '轻生', '结束生命', '自残', '伤害自己',
-  '割腕', '安眠药', '跳楼', '想死', '活着没意思', '没有活下去', '自我了断', '了结自己',
-  '结束一切', '一了百了', '撑不下去', '撑不住',
-];
 
 export const CRISIS_MESSAGE = [
   '如果你现在感到极度痛苦或有过伤害自己的想法，请一定寻求专业帮助：',
@@ -511,6 +507,15 @@ const DEMO_LETTERS = [
 
 /** 免费持久化：整库快照恢复（清空业务表后按依赖顺序重建） */
 const BUSINESS_TABLES = ['emotions', 'echoes', 'reports', 'telemetry', 'phq9_scores', 'feedback'];
+/** 各表允许写入的列白名单：恢复文件即使被伪造，列名也不进入 SQL 拼接 */
+const RESTORE_COLUMNS: Record<string, Set<string>> = {
+  emotions: new Set(['user_id', 'star_id', 'content', 'emotion_type', 'temperature', 'weight', 'time_feel', 'intensity', 'valence', 'arousal', 'dominance', 'is_public', 'match_note', 'comfort', 'created_at']),
+  echoes: new Set(['emotion_id', 'user_id', 'echo_type', 'created_at']),
+  reports: new Set(['emotion_id', 'user_id', 'reason', 'created_at']),
+  telemetry: new Set(['event', 'uid_hash', 'meta', 'created_at']),
+  phq9_scores: new Set(['user_id', 'total', 'level', 'self_harm', 'created_at']),
+  feedback: new Set(['user_id', 'mood_before', 'mood_after', 'comment', 'created_at']),
+};
 const restoreSnapshot = async (tables: Record<string, unknown[]>): Promise<void> => {
   // 先清空（按外键依赖反向删）
   const delOrder = ['echoes', 'reports', 'feedback', 'phq9_scores', 'telemetry', 'emotions'];
@@ -522,7 +527,10 @@ const restoreSnapshot = async (tables: Record<string, unknown[]>): Promise<void>
     const rows = tables[t];
     if (!rows || rows.length === 0) continue;
     const first = rows[0];
-    const cols = Object.keys(first).filter((k) => k !== 'id'); // id 自增，让 DB 重新分配
+    const allowed = RESTORE_COLUMNS[t];
+    if (!allowed) continue;
+    // id 自增让 DB 重新分配；列名必须命中白名单，杜绝 SQL 拼接注入
+    const cols = Object.keys(first).filter((k) => k !== 'id' && allowed.has(k));
     if (cols.length === 0) continue;
     const ph = cols.map(() => '?').join(',');
     const sql = `INSERT INTO ${t} (${cols.join(',')}) VALUES (${ph})`;
@@ -1194,6 +1202,11 @@ app.get('/api/health', async (_req, res) => {
 // 静态文件服务（前端）
 // ============================================================
 
+// 未定义的 /api/* 路由统一返回 JSON 404（避免被下方 SPA 兜底吞成 200 + index.html）
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: '接口不存在' });
+});
+
 if (existsSync(DIST_PATH)) {
   app.use(express.static(DIST_PATH));
   app.get('*', (_req, res) => {
@@ -1218,6 +1231,30 @@ if (existsSync(DIST_PATH)) {
 /** 实时广播函数（submit 成功后触发"新信件流星"） */
 let liveBroadcast: ((msg: object) => void) | null = null;
 
+// 统一 upgrade 分发：/ws 与 /ws/live 各自注册，未匹配路径直接销毁 socket，
+// 避免 Node 因已有 upgrade 监听器而不再默认销毁、异常请求挂住句柄
+type WsUpgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
+const upgradeRoutes: Record<string, WsUpgradeHandler> = {};
+
+/** 30s 心跳：ping 不通的死连接直接 terminate，防止 clients 滞留导致在线人数虚高 */
+const attachHeartbeat = (wss: WebSocketServer) => {
+  const timer = setInterval(() => {
+    wss.clients.forEach((ws) => {
+      const ext = ws as WebSocket & { isAlive?: boolean };
+      if (ext.isAlive === false) { ext.terminate(); return; }
+      ext.isAlive = false;
+      ext.ping();
+    });
+  }, 30000);
+  wss.on('close', () => clearInterval(timer));
+};
+
+const markAlive = (ws: WebSocket) => {
+  const ext = ws as WebSocket & { isAlive?: boolean };
+  ext.isAlive = true;
+  ext.on('pong', () => { ext.isAlive = true; });
+};
+
 const setupLiveRelay = (server: ReturnType<typeof createServer>) => {
   // noServer + 手动 upgrade 分发：避免与 /ws（投影）WSS 冲突——
   // 原生 server 模式下，先注册的 WSS 会对不匹配自身 path 的 upgrade 直接返回 400，
@@ -1225,11 +1262,9 @@ const setupLiveRelay = (server: ReturnType<typeof createServer>) => {
   const wssLive = new WebSocketServer({ noServer: true });
   const clients = new Set<WebSocket>();
 
-  server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url || '/', 'http://localhost');
-    if (url.pathname !== '/ws/live') return;
+  upgradeRoutes['/ws/live'] = (req, socket, head) => {
     wssLive.handleUpgrade(req, socket, head, (ws) => wssLive.emit('connection', ws, req));
-  });
+  };
 
   const broadcast = (msg: object) => {
     const raw = JSON.stringify(msg);
@@ -1241,6 +1276,7 @@ const setupLiveRelay = (server: ReturnType<typeof createServer>) => {
   liveBroadcast = (msg) => broadcast(msg);
 
   wssLive.on('connection', (socket) => {
+    markAlive(socket);
     clients.add(socket);
     broadcast({ type: 'presence', online: clients.size });
 
@@ -1269,7 +1305,9 @@ const setupLiveRelay = (server: ReturnType<typeof createServer>) => {
       clients.delete(socket);
     });
   });
+  attachHeartbeat(wssLive);
   console.log('📡 实时通道已启动：/ws/live（在线人数 + 流星）');
+  return wssLive;
 };
 
 // ============================================================
@@ -1278,12 +1316,11 @@ const setupLiveRelay = (server: ReturnType<typeof createServer>) => {
 
 const setupProjectionRelay = (server: ReturnType<typeof createServer>) => {
   const wss = new WebSocketServer({ noServer: true });
-  server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url || '/', 'http://localhost');
-    if (url.pathname !== '/ws') return;
+  upgradeRoutes['/ws'] = (req, socket, head) => {
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
-  });
+  };
   wss.on('connection', (socket, req) => {
+    markAlive(socket);
     const reqUrl = new URL(req.url || '/', 'http://localhost');
     if (reqUrl.searchParams.get('token') !== WS_TOKEN) {
       console.warn('[ws] 已拒绝未授权连接:', req.socket.remoteAddress);
@@ -1300,6 +1337,7 @@ const setupProjectionRelay = (server: ReturnType<typeof createServer>) => {
     });
     socket.on('error', () => { /* 忽略单个连接错误 */ });
   });
+  attachHeartbeat(wss);
   console.log('📡 投影控制 WebSocket 已启动：/ws（token 鉴权）');
   return wss;
 };
@@ -1330,8 +1368,15 @@ initDB().then(async () => {
   }
 
   await seedDemoData();
-  setupProjectionRelay(server);
-  setupLiveRelay(server);
+  const wssProj = setupProjectionRelay(server);
+  const wssLive = setupLiveRelay(server);
+  // 单一 upgrade 分发入口：命中 /ws 或 /ws/live 转发对应 WSS，其余路径销毁 socket
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url || '/', 'http://localhost');
+    const handler = upgradeRoutes[url.pathname];
+    if (handler) handler(req, socket, head);
+    else socket.destroy();
+  });
 
   server.listen(PORT, () => {
     console.log(`✨ 星穹邮局 API 已启动：http://localhost:${PORT}`);
@@ -1353,6 +1398,10 @@ initDB().then(async () => {
   });
 
   const shutdown = () => {
+    // 优雅关闭：先停接收新连接并断开 WS，再落盘，避免 npm→tsx 信号转发链下丢数据
+    try { wssLive?.close(); } catch { /* ignore */ }
+    try { wssProj?.close(); } catch { /* ignore */ }
+    try { server.close(); } catch { /* ignore */ }
     try { db.saveNow(); } catch { /* ignore */ }
     try { db.close(); } catch { /* ignore */ }
     process.exit(0);

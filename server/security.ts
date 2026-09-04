@@ -67,9 +67,28 @@ interface AdminGuardState {
   lockedUntil: number;
 }
 
-const adminState: AdminGuardState = { failCount: 0, lockedUntil: 0 };
+/** 按 IP 记录失败状态：全局单例会被公网扫描器 5 次错 token 踩锁，造成管理端 DoS */
+const adminStates = new Map<string, AdminGuardState>();
 const MAX_FAILS = 5;
 const LOCK_MS = 15 * 60 * 1000; // 15 分钟
+const GC_INTERVAL_MS = 30 * 60 * 1000; // 每 30 分钟清理一次失活条目，防 Map 无界增长
+let lastGcAt = 0;
+
+const getGuardState = (ip: string): AdminGuardState => {
+  const now = Date.now();
+  if (now - lastGcAt > GC_INTERVAL_MS) {
+    lastGcAt = now;
+    for (const [k, v] of adminStates) {
+      if (v.failCount === 0 && v.lockedUntil < now) adminStates.delete(k);
+    }
+  }
+  let st = adminStates.get(ip);
+  if (!st) {
+    st = { failCount: 0, lockedUntil: 0 };
+    adminStates.set(ip, st);
+  }
+  return st;
+};
 
 /** 审计日志（管理端访问/失败尝试） */
 export const auditLog = (action: string, detail: string): void => {
@@ -78,10 +97,12 @@ export const auditLog = (action: string, detail: string): void => {
   // 可选：写入日志文件（生产建议接云日志）
 };
 
-/** 管理端守卫中间件：Bearer token 校验 + 失败锁定 */
+/** 管理端守卫中间件：Bearer token 校验 + 失败锁定（按 IP） */
 export const adminGuard = (req: Request, res: Response, next: NextFunction): void => {
+  const state = getGuardState(req.ip || 'unknown');
+
   // 锁定状态检查
-  if (adminState.lockedUntil > Date.now()) {
+  if (state.lockedUntil > Date.now()) {
     auditLog('ADMIN_BLOCKED', `ip=${req.ip} reason=rate-lock`);
     res.status(429).json({ error: '尝试过于频繁，已临时锁定，请稍后再试' });
     return;
@@ -101,18 +122,18 @@ export const adminGuard = (req: Request, res: Response, next: NextFunction): voi
   const safeEqual = a.length === b.length && cryptoTimingSafeEqual(a, b);
 
   if (safeEqual) {
-    adminState.failCount = 0;
+    state.failCount = 0;
     auditLog('ADMIN_OK', `ip=${req.ip} path=${req.path}`);
     next();
     return;
   }
 
-  // 失败计数 + 锁定
-  adminState.failCount++;
-  auditLog('ADMIN_FAIL', `ip=${req.ip} path=${req.path} fail#${adminState.failCount}`);
-  if (adminState.failCount >= MAX_FAILS) {
-    adminState.lockedUntil = Date.now() + LOCK_MS;
-    auditLog('ADMIN_LOCKED', `ip=${req.ip} locked-until=${new Date(adminState.lockedUntil).toISOString()}`);
+  // 失败计数 + 锁定（只影响来源 IP，不影响其他管理员）
+  state.failCount++;
+  auditLog('ADMIN_FAIL', `ip=${req.ip} path=${req.path} fail#${state.failCount}`);
+  if (state.failCount >= MAX_FAILS) {
+    state.lockedUntil = Date.now() + LOCK_MS;
+    auditLog('ADMIN_LOCKED', `ip=${req.ip} locked-until=${new Date(state.lockedUntil).toISOString()}`);
   }
   res.status(401).json({ error: '未授权' });
 };

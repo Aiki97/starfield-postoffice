@@ -734,7 +734,6 @@ const CameraFlyToStar = () => {
   const cameraTarget = useStarStore((state) => state.cameraTarget);
   const setCameraTarget = useStarStore((state) => state.setCameraTarget);
   const cameraTargetEmotion = useStarStore((state) => state.cameraTargetEmotion);
-  const isCameraOpen = useStarStore((state) => state.isCameraOpen);
   const handZoomLevel = useStarStore((state) => state.handZoomLevel);
   const handDetected = useStarStore((state) => state.handDetected);
   const handGesture = useStarStore((state) => state.handGesture);
@@ -814,7 +813,9 @@ const CameraFlyToStar = () => {
     }
     prevCameraTarget.current = cameraTarget;
 
-    if (!isCameraOpen || animating.current) return;
+    // 不再以 isCameraOpen 作为闸门：触摸手势与摄像头手势共用这套监听，
+    // 若在此拦截，HandZoom 关闭摄像头后 TouchGestures 的旋转会同时失效
+    if (animating.current) return;
     if (!controlsRef.current) return;
 
     const controls = controlsRef.current;

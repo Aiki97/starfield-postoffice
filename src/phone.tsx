@@ -28,14 +28,19 @@ function Phone() {
     lastSend: 0,
   });
 
-  // 建立 WebSocket 连接（自动重连）
+  // 建立 WebSocket 连接（自动重连；卸载后必须彻底停止，否则 onclose 会
+  // 在组件销毁后继续 3 秒新建连接，形成脱离 React 的重连循环）
   useEffect(() => {
     const wsToken = import.meta.env.VITE_WS_TOKEN || 'starfield-relay';
     const wsUrl =
       import.meta.env.VITE_WS_URL ||
       `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?token=${encodeURIComponent(wsToken)}`;
 
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
     const connect = () => {
+      if (disposed) return;
       setConn('connecting');
       let socket: WebSocket;
       try {
@@ -47,13 +52,19 @@ function Phone() {
       socket.onopen = () => setConn('open');
       socket.onclose = () => {
         setConn('closed');
-        setTimeout(connect, 3000);
+        if (!disposed && !retryTimer) {
+          retryTimer = setTimeout(() => { retryTimer = null; connect(); }, 3000);
+        }
       };
       socket.onerror = () => socket.close();
     };
 
     connect();
-    return () => socketRef.current?.close();
+    return () => {
+      disposed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      socketRef.current?.close();
+    };
   }, []);
 
   // 发送指令（节流，避免高频 touchmove 洪泛）

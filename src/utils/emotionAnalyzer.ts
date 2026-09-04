@@ -30,16 +30,22 @@ const CF_WORKER_TOKEN = import.meta.env.VITE_CF_WORKER_TOKEN || '';
 /** 备用：本地 Express 后端（开发环境经 Vite proxy 转发） */
 const LOCAL_PROXY = '/api/analyze';
 
-/** 归一化校验：CF Worker 只返回 5 维（无 VAD），这里补齐 VAD 并约束取值范围 */
+/** 六类情绪枚举（与 emotionCore/后端一致） */
+const EMOTION_TYPES: readonly string[] = ['longing', 'regret', 'relief', 'anxiety', 'loneliness', 'hope'];
+
+/**
+ * 归一化校验：CF Worker 只返回 5 维（无 VAD），这里补齐 VAD 并约束取值范围。
+ * 情绪类型非法时抛错（而非静默兜底）：让调用方降级到下一级引擎，
+ * 避免接口异常时所有信件被系统性判成"希望"。
+ */
 const normalizeEmotion = (raw: Record<string, unknown>): EmotionVector => {
-  const type = String(raw.type || 'neutral');
+  const type = String(raw.type || '');
+  if (!EMOTION_TYPES.includes(type)) {
+    throw new Error(`非法情绪类型: ${type}`);
+  }
   const temp = String(raw.temperature || 'neutral');
   return {
-    type: (
-      ['longing', 'regret', 'relief', 'anxiety', 'loneliness', 'hope'] as const
-    ).includes(type as EmotionVector['type'])
-      ? (type as EmotionVector['type'])
-      : 'hope',
+    type: type as EmotionVector['type'],
     temperature: temp === 'warm' || temp === 'cold' ? temp : 'neutral',
     weight: Math.max(1, Math.min(10, Number(raw.weight) || 5)),
     timeFeel: (

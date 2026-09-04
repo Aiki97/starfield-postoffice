@@ -5,7 +5,7 @@
  * 信写完的那一刻，情绪也留在了那颗星上，继续陪着你看夜空。
  * 点击辉光 = 打开这颗星（看到自己写下的话与回声）。
  */
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useStarStore, type StarLetter } from '../store/starStore';
@@ -48,6 +48,7 @@ export const MyStarGlows = () => {
   const letters = useStarStore((s) => s.letters);
   const setSelectedStar = useStarStore((s) => s.setSelectedStar);
   const glowTexture = useMemo(makeGlowTexture, []);
+  useEffect(() => () => { glowTexture.dispose(); }, [glowTexture]);
   const refs = useRef<(THREE.Sprite | null)[]>([]);
   const phase = useRef(0);
 

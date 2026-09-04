@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react';
+import { useMemo, useEffect, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import {
   BufferGeometry,
@@ -438,6 +438,23 @@ export const GalaxySpiral = ({ boost = 1 }: { boost?: number }) => {
     sprite.position.set(0, 0, 0);
     return sprite;
   }, [boost]);
+
+  // 卸载时释放全部 GPU 资源（5.9 万粒子 × geometry/material/texture，不释放会随页面切换累积泄漏）
+  useEffect(() => {
+    return () => {
+      const disposePoints = (p: Points) => {
+        p.geometry.dispose();
+        const m = p.material as ShaderMaterial;
+        m.dispose();
+        (m.uniforms.uTexture.value as CanvasTexture).dispose();
+      };
+      disposePoints(spiralPoints);
+      disposePoints(nebulaPoints);
+      disposePoints(bgStars);
+      coreSprite.material.map?.dispose();
+      coreSprite.material.dispose();
+    };
+  }, [spiralPoints, nebulaPoints, bgStars, coreSprite]);
 
   // 动画：缓慢自转 + 更新 shader 时间
   useFrame((state, delta) => {

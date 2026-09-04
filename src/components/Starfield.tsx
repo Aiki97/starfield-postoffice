@@ -1,4 +1,4 @@
-import { useMemo, useCallback, useRef } from 'react';
+import { useMemo, useCallback, useEffect, useRef } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import type { ThreeEvent } from '@react-three/fiber';
 import { useStarStore } from '../store/starStore';
@@ -195,6 +195,17 @@ export const Starfield = ({ boost = 1 }: { boost?: number }) => {
     return { group: g, geometry: geo, material: mat };
   }, [stars, boost]);
 
+  // 释放被替换掉的 GPU 资源（stars/boost 每次变化都会重建整套 geometry/material/texture，
+  // 不 dispose 会随批量加载累积泄漏 8.3 万星规模的 GPU 缓冲）
+  useEffect(() => {
+    return () => {
+      geometry?.dispose();
+      material?.dispose();
+      const tex = material?.uniforms.uTexture.value as CanvasTexture | undefined;
+      tex?.dispose();
+    };
+  }, [geometry, material]);
+
   // 动画帧：更新时间 uniform（不再自转，相机轨道控制已提供旋转体验）
   useFrame((state) => {
     if (materialRef.current) {
@@ -268,6 +279,16 @@ const SelectedStarGlow = ({ star }: { star: StarData }) => {
     matRef.current = mat;
     return new ThreePoints(geo, mat);
   }, [star]);
+
+  // 切换选中星时释放旧光晕的 GPU 资源
+  useEffect(() => {
+    return () => {
+      const mat = glowPoints.material as ShaderMaterial;
+      glowPoints.geometry.dispose();
+      mat.dispose();
+      (mat.uniforms.uTexture.value as CanvasTexture).dispose();
+    };
+  }, [glowPoints]);
 
   useFrame((state) => {
     if (matRef.current) {

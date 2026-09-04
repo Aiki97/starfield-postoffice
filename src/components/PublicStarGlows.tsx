@@ -5,7 +5,7 @@
  * 让第一次进入的人看到"这片宇宙不是空的"——有人在这里留下过心情。
  * 点击这些星星即可看到匿名信件与回声（StarPanel 已支持 publicStar）。
  */
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useStarStore } from '../store/starStore';
@@ -46,6 +46,7 @@ export const PublicStarGlows = () => {
   const stars = useStarStore((s) => s.stars);
   const publicStars = useStarStore((s) => s.publicStars);
   const glowTexture = useMemo(makeGlowTexture, []);
+  useEffect(() => () => { glowTexture.dispose(); }, [glowTexture]);
   const refs = useRef<(THREE.Sprite | null)[]>([]);
   const phase = useRef(0);
 

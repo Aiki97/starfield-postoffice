@@ -32,12 +32,27 @@ function Projection() {
 
   // 加载真实星表（投影模式下亮星优先，暗星后台继续）
   useEffect(() => {
-    loadStarsBinary(undefined, (batch: StarData[]) => {
+    // 与主屏相同的节流策略：83k 星分 17 批逐批全量拷贝会重复触发 Starfield 重建，
+    // 400ms 节流后合并为 ~3-4 次 store 更新
+    let pendingStars: StarData[] = [];
+    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushStars = () => {
+      if (pendingStars.length === 0) return;
       const current = useStarStore.getState().stars;
       const existing = new Set(current.map((st) => st.id));
-      const unique = batch.filter((st) => !existing.has(st.id));
-      if (unique.length > 0) {
-        setStars([...current, ...unique]);
+      const uniqueNew = pendingStars.filter((st) => !existing.has(st.id));
+      if (uniqueNew.length > 0) {
+        setStars([...current, ...uniqueNew]);
+      }
+      pendingStars = [];
+      throttleTimer = null;
+    };
+
+    loadStarsBinary(undefined, (batch: StarData[]) => {
+      pendingStars.push(...batch);
+      if (!throttleTimer) {
+        throttleTimer = setTimeout(flushStars, 400);
       }
     })
       .then((data) => setStars(data))
@@ -47,11 +62,13 @@ function Projection() {
           .catch(() => setStars(generateStarCatalog(50000)));
       })
       .finally(() => {
+        flushStars();
         setLoading(false);
         // 首次加载完成后自动淡出角标
         hudTimer.current = setTimeout(() => setShowHud(false), 4000);
       });
     return () => {
+      if (throttleTimer) clearTimeout(throttleTimer);
       if (hudTimer.current) clearTimeout(hudTimer.current);
     };
   }, [setStars]);

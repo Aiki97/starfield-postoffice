@@ -511,6 +511,9 @@ export const HandZoom = () => {
       if (gestureToastTimerRef.current) {
         clearTimeout(gestureToastTimerRef.current);
       }
+      // 释放 MediaPipe 的 WASM/GPU 资源（close 后不可复用，卸载即终点）
+      landmarkerRef.current?.close();
+      landmarkerRef.current = null;
     };
   }, []);
 

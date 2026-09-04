@@ -5,7 +5,7 @@
  * 来源：本机提交（LetterModal 就地触发）+ 实时频道（他人的信）。
  * 一颗流星从远处缓缓划过，约 1.4s 淡出。
  */
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useStarStore } from '../store/starStore';
@@ -65,14 +65,15 @@ const trajectory = (starId: number): { from: THREE.Vector3; to: THREE.Vector3 } 
 export const ShootingStarFX = () => {
   const shootingStars = useStarStore((s) => s.shootingStars);
   const glow = useMemo(makeGlowTexture, []);
+  useEffect(() => () => { glow.dispose(); }, [glow]);
   const refs = useRef<(THREE.Sprite | null)[]>([]);
 
-  // 每帧清理过期的流星
+  // 每帧清理过期的流星（只删过期项；旧实现把条件写反，清理的是未过期的流星）
   useFrame(() => {
     const now = Date.now();
     const store = useStarStore.getState();
-    if (store.shootingStars.some((st) => now - st.ts > LIFE)) {
-      store.shootingStars.filter((st) => now - st.ts <= LIFE).forEach((st) => store.removeShootingStar(st.id));
+    for (const st of store.shootingStars) {
+      if (now - st.ts > LIFE) store.removeShootingStar(st.id);
     }
   });
 

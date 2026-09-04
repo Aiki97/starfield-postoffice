@@ -77,11 +77,16 @@ export const LetterModal = () => {
   const [speechSupported] = useState(() => isSpeechRecognitionSupported());
   /** 分析耗时（提交时间戳；必须放在任何条件 return 之前，遵守 Hooks 规则） */
   const startTimeRef = useRef(Date.now());
+  /** 结果展示 / 相机飞行的延迟定时器（提前关闭时撤销，避免幽灵回调改动全局状态） */
+  const resultTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 关闭时停止语音（必须放在条件 return 之前，保证 hooks 顺序稳定）
   useEffect(() => {
     return () => {
       stopDictation();
+      if (resultTimerRef.current) clearTimeout(resultTimerRef.current);
+      if (flyTimerRef.current) clearTimeout(flyTimerRef.current);
     };
   }, []);
 
@@ -197,11 +202,11 @@ export const LetterModal = () => {
         sendShootingStar({ starId: matched.id, emotion: emotion.type });
       }
 
-      // 延迟展示结果，制造仪式感
-      setTimeout(() => setPhase('result'), 1200);
+      // 延迟展示结果，制造仪式感（记录句柄：用户提前关闭时撤销，避免幽灵回调）
+      resultTimerRef.current = setTimeout(() => setPhase('result'), 1200);
 
       // 再延迟飞向星星
-      setTimeout(() => {
+      flyTimerRef.current = setTimeout(() => {
         setCameraTarget(matched.position);
         setFocusStarId(matched.id);
         setCameraTargetEmotion(emotion.type); // 情绪类型用于定位偏移
@@ -216,6 +221,8 @@ export const LetterModal = () => {
   const close = () => {
     stopDictation();
     setListening(false);
+    if (resultTimerRef.current) { clearTimeout(resultTimerRef.current); resultTimerRef.current = null; }
+    if (flyTimerRef.current) { clearTimeout(flyTimerRef.current); flyTimerRef.current = null; }
     if (currentLetter.trim().length > 0) track('letter_cancelled');
     setIsOpen(false);
     setError('');

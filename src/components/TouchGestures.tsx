@@ -19,11 +19,9 @@ const QUICK_TAP_MS = 300;
 
 export const TouchGestures = () => {
   const setHandZoomLevel = useStarStore((s) => s.setHandZoomLevel);
-  const handZoomLevel = useStarStore((s) => s.handZoomLevel);
   const setHandDetected = useStarStore((s) => s.setHandDetected);
   const setHandGesture = useStarStore((s) => s.setHandGesture);
   const setHandPosition = useStarStore((s) => s.setHandPosition);
-  const setIsCameraOpen = useStarStore((s) => s.setIsCameraOpen);
 
   // refs for gesture state (avoid stale closure)
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
@@ -90,8 +88,8 @@ export const TouchGestures = () => {
     const touches = e.touches;
     touchMovedRef.current = true;
 
-    // 阻止页面滚动
-    if (e.cancelable) e.preventDefault();
+    // 阻止页面滚动只对 3D 画布生效：侧栏信件列表 / PHQ9 弹窗等内容区域必须保留滚动
+    if (e.target instanceof HTMLCanvasElement && e.cancelable) e.preventDefault();
 
     if (touches.length === 1 && initialPinchDistRef.current === 0) {
       // 单指移动 → 旋转视角
@@ -166,8 +164,8 @@ export const TouchGestures = () => {
   };
 
   useEffect(() => {
-    // 始终开启"相机"状态（Touch 模式下无需实际摄像头）
-    setIsCameraOpen(true);
+    // 说明：不再抢占 isCameraOpen 全局开关——CameraFlyToStar 已常驻监听手势状态，
+    // 这里与 HandZoom.stopCamera 各自独立，避免互相争抢导致触摸旋转失效
 
     // 挂载事件（使用 capture phase 确保优先捕获）
     document.addEventListener('touchstart', handleTouchStart, { passive: true, capture: true });
@@ -182,7 +180,7 @@ export const TouchGestures = () => {
       document.removeEventListener('touchcancel', handleTouchEnd, { capture: true });
       clearLongPress();
     };
-  }, [setIsCameraOpen]);
+  }, []);
 
   return null;
 };
