@@ -50,10 +50,10 @@ GLM_API_KEY=你的智谱Key
 |---|---|---|
 | "你好" | loneliness | 规则无语义，只能猜 |
 | "我爱你" | loneliness | 同上 |
-| "我爱你陈扩祺" | loneliness | **明显误判**：应为 longing/hope 一类 |
+| "我爱你小星" | loneliness | **明显误判**：应为 longing/hope 一类 |
 
 接入 GLM 后此类文本应判向想念/期待——这正是"细腻度"要解决的问题，
-建议启用后用 `/api/analyze` 直接测：`curl -X POST localhost:3001/api/analyze -H "Content-Type: application/json" -d '{"text":"我爱你陈扩祺"}'`
+建议启用后用 `/api/analyze` 直接测：`curl -X POST localhost:3001/api/analyze -H "Content-Type: application/json" -d '{"text":"我爱你小星"}'`
 
 ---
 
@@ -136,12 +136,12 @@ DELETE FROM telemetry;
 
 | 文本 | 本地规则旧判定 | GLM 新判定（VAD 全维度） |
 |---|---|---|
-| 我爱你陈扩祺 | loneliness ❌ | **longing 思念** w=7 temp=warm v=8 a=7 d=6 ✅ |
+| 我爱你小星 | loneliness ❌ | **longing 思念** w=7 temp=warm v=8 a=7 d=6 ✅ |
 | 其实我已经不那么难过了，只是偶尔翻翻聊天记录 | — | **relief 释然** w=3 v=5 a=3 d=6（放下得很平静）✅ |
 | 熬夜改论文崩溃，可想到快毕业又期待 | — | **anxiety 焦虑** w=8 v=2 a=6 d=5（压力大但带期待）✅ |
 | 一个人吃饭，一个人走路，一个人看日落 | loneliness | loneliness w=7 v=2 a=3 d=3（压低唤醒的孤独）✅ |
 
-"我爱你陈扩祺"从误判孤独 → 正确判为思念，且给出细腻的强度/效价——这是 GLM 接入的直接证据。
+"我爱你小星"从误判孤独 → 正确判为思念，且给出细腻的强度/效价——这是 GLM 接入的直接证据。
 
 ## 五、下一步
 

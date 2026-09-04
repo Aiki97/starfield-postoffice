@@ -128,7 +128,8 @@ export const LetterModal = () => {
       let savedEmotionId: number | undefined; // 后端 emotions.id（回声上送用）
 
       try {
-        const apiResult = await submitStar(text, true);
+        // 时间胶囊信件不公开（与 UI 承诺一致：isPublic=false 后端不落公开星穹、不广播流星）
+        const apiResult = await submitStar(text, capsuleYears === 0);
         if (!apiResult.success || !apiResult.star) throw new Error('API 返回无效');
 
         emotion = apiResult.emotion;

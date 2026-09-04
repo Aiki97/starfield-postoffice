@@ -10,6 +10,9 @@ dist/
 star_post.db
 *.db
 
+# 数据快照含真实用户来信（隐私红线：绝不入库；本地保留供启动时自动恢复）
+data/seed-db.json
+
 # HYG 星表原始 CSV 压缩版（保留原始 CSV 用于部署）
 athyg_v3/hyglike_from_athyg_v32.csv.gz
 

@@ -148,6 +148,15 @@ const echoLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: '回声发送过于频繁，请稍后再试' },
 });
+// /api/analyze 每次请求会触发一次最长 10s 的 AI 外呼（GLM/DeepSeek），
+// 不设限流会成为第三方 API 费用/资源的 DoS 入口
+const analyzeLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: '分析请求过于频繁，请稍后再试' },
+});
 
 // ============================================================
 // 数据库（统一接口：sql.js / MySQL）
@@ -596,7 +605,7 @@ const PRESET_PUBLIC_STARS = [
 // ============================================================
 
 // 0. POST /api/analyze
-app.post('/api/analyze', async (req, res) => {
+app.post('/api/analyze', analyzeLimiter, async (req, res) => {
   try {
     const { text } = req.body;
     if (!text || typeof text !== 'string' || text.length > 500) {

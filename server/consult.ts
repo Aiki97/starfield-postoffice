@@ -142,7 +142,7 @@ const callLLM = async (conf: { key: string; url: string; model: string }, messag
 
 const cleanReply = (raw: string, maxLen: number): string => {
   if (!raw) return '';
-  const s = raw.trim().replace(/s+/g, ' ');
+  const s = raw.trim().replace(/\s+/g, ' ');
   return s.length > maxLen ? s.slice(0, maxLen) + '…' : s;
 };
 
