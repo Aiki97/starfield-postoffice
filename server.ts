@@ -14,6 +14,7 @@
 import crypto from 'crypto';
 import express from 'express';
 import cors from 'cors';
+import compression from 'compression';
 import rateLimit from 'express-rate-limit';
 import { readFileSync, existsSync } from 'fs';
 import path from 'path';
@@ -121,6 +122,9 @@ app.disable('x-powered-by');
 // 不设置会让 express-rate-limit 抛 ERR_ERL_UNEXPECTED_X_FORWARDED_FOR
 app.set('trust proxy', 1);
 app.use(securityHeaders);
+// gzip 压缩（文本类响应自动生效，wasm/图片等已压缩格式会被跳过）：
+// 主包 JS 裸传 ~1.3MB（vendor-three 700KB / vendor-react 236KB），gzip 后传输量降至约 1/3
+app.use(compression());
 app.use(cors({
   origin: (origin, cb) => {
     if (isOriginAllowed(origin)) return cb(null, true);
@@ -1208,7 +1212,20 @@ app.use('/api', (_req, res) => {
 });
 
 if (existsSync(DIST_PATH)) {
-  app.use(express.static(DIST_PATH));
+  // 缓存策略：Vite 带 hash 文件名的资源内容不可变 → 缓存一年（重复访问 3.8MB 星表不再重新下载）；
+  // FilesetResolver 依赖的 wasm/task 原名文件 → 短缓存；html 入口 → no-cache（部署后立即生效新版本）
+  const HASHED_ASSET_RE = /-[A-Za-z0-9_-]{8}\.\w+$/;
+  app.use(express.static(DIST_PATH, {
+    setHeaders: (res, filePath) => {
+      if (filePath.endsWith('.html')) {
+        res.setHeader('Cache-Control', 'no-cache');
+      } else if (HASHED_ASSET_RE.test(path.basename(filePath))) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      } else {
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+      }
+    },
+  }));
   app.get('*', (_req, res) => {
     const indexPath = path.join(DIST_PATH, 'index.html');
     if (existsSync(indexPath)) {

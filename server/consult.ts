@@ -126,17 +126,21 @@ const callLLM = async (conf: { key: string; url: string; model: string }, messag
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 12_000);
-    const res = await fetch(conf.url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + conf.key },
-      body: JSON.stringify({ model: conf.model, messages, temperature: 0.7, max_tokens: 400 }),
-      signal: ctrl.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const data = await res.json();
-    const content: unknown = data.choices?.[0]?.message?.content;
-    return typeof content === 'string' ? content : null;
+    try {
+      const res = await fetch(conf.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + conf.key },
+        body: JSON.stringify({ model: conf.model, messages, temperature: 0.7, max_tokens: 400 }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const content: unknown = data.choices?.[0]?.message?.content;
+      return typeof content === 'string' ? content : null;
+    } finally {
+      // 请求失败/超时也要清掉定时器，否则句柄会让事件循环多挂最长 12s
+      clearTimeout(timer);
+    }
   } catch { return null; }
 };
 

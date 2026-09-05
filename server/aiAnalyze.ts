@@ -131,29 +131,33 @@ const callProvider = async (
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10_000);
-    const res = await fetch(conf.url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${conf.key}`,
-      },
-      body: JSON.stringify({
-        model: conf.model,
-        messages: [
-          { role: 'system', content: '你是一个情绪分析专家。只输出 JSON，不输出任何其他文字。' },
-          { role: 'user', content: AI_PROMPT + text },
-        ],
-        temperature: 0.3,
-        max_tokens: 520,
-      }),
-      signal: ctrl.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const data = await res.json();
-    const content: unknown = data.choices?.[0]?.message?.content;
-    if (typeof content !== 'string') return null;
-    return parseEmotion(content);
+    try {
+      const res = await fetch(conf.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${conf.key}`,
+        },
+        body: JSON.stringify({
+          model: conf.model,
+          messages: [
+            { role: 'system', content: '你是一个情绪分析专家。只输出 JSON，不输出任何其他文字。' },
+            { role: 'user', content: AI_PROMPT + text },
+          ],
+          temperature: 0.3,
+          max_tokens: 520,
+        }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const content: unknown = data.choices?.[0]?.message?.content;
+      if (typeof content !== 'string') return null;
+      return parseEmotion(content);
+    } finally {
+      // 请求失败/超时也要清掉定时器，否则句柄会让事件循环多挂最长 10s
+      clearTimeout(timer);
+    }
   } catch {
     return null;
   }
