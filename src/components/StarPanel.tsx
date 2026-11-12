@@ -1,26 +1,46 @@
 /**
- * 星穹邮局 · 选中星星信息面板
+ * 星穹邮局 · 选中星星信息面板（v2 设计系统）
  *
- * 支持两种数据源（2026-08 补完"他人星穹"功能）：
+ * 支持两种数据源：
  * - selectedLetter：自己的信件（回声上送 emotionId）
  * - publicStar：他人的公开信件（匿名展示 content + 回声）
+ *
+ * 布局：PC = 左侧悬浮面板；手机 = 底部 Sheet（CSS 媒体查询）
  */
 import { useState, useRef, useEffect } from 'react';
-import { useStarStore, ECHO_LABELS, type StarLetter, type PublicStar, type EchoType } from '../store/starStore';
+import { useStarStore, ECHO_LABELS, type StarLetter, type PublicStar, type EchoType, type EmotionVector } from '../store/starStore';
 import type { StarData } from '../utils/parseHYG';
 import { matchStarKnowledgeWithDist } from '../data/starKnowledge';
 import { getSkyPosition, azimuthToText, altitudeToText } from '../utils/skyPosition';
-import { speak, stopSpeaking, isSpeechSynthesisSupported } from '../utils/speech';
+import { speak, isSpeechSynthesisSupported } from '../utils/speech';
 import { track } from '../utils/telemetry';
+import { sendReport } from '../utils/api';
+import { EmotionTag, EMOTION_LABELS } from './EmotionTag';
 import s from '../App.module.css';
 
-const EMOTION_LABELS: Record<string, string> = {
-  longing: '思念', regret: '遗憾', relief: '释然',
-  anxiety: '焦虑', loneliness: '孤独', hope: '希望',
-};
 const TEMP_LABELS: Record<string, string> = {
   warm: '温暖', neutral: '平和', cold: '清冷',
 };
+
+const TIME_FEEL_WORD: Record<string, string> = {
+  past: '回望过去', present: '就在此刻', future: '指向未来',
+};
+
+const SPECTRUM_WORD: Record<string, string> = {
+  O: '炽蓝光谱', B: '蓝白光谱', A: '银白光谱',
+  F: '暖白光谱', G: '暖金光谱', K: '橙黄光谱', M: '绯红光谱',
+};
+
+const intensityWord = (v: number): string =>
+  v >= 8 ? '强烈的情绪' : v >= 6 ? '明显的情绪' : v >= 4 ? '中等强度' : '轻微的情绪';
+
+/** 举报原因（与服务端 /api/reports 白名单一致） */
+const REPORT_REASONS = [
+  { key: 'spam', label: '垃圾广告' },
+  { key: 'abuse', label: '攻击辱骂' },
+  { key: 'sensitive', label: '敏感不适' },
+  { key: 'other', label: '其他' },
+] as const;
 
 interface StarPanelProps {
   star: StarData;
@@ -31,20 +51,26 @@ interface StarPanelProps {
 }
 
 export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPanelProps) => {
-  const hasEchoSent = useStarStore((s) => s.hasEchoSent);
-  const kidMode = useStarStore((s) => s.kidMode);
-  const collections = useStarStore((s) => s.collections);
-  const toggleCollect = useStarStore((s) => s.toggleCollect);
-  const hasCollected = useStarStore((s) => s.hasCollected);
-  const starNames = useStarStore((s) => s.starNames);
-  const setName = useStarStore((s) => s.setName);
+  const hasEchoSent = useStarStore((st) => st.hasEchoSent);
+  const kidMode = useStarStore((st) => st.kidMode);
+  const toggleCollect = useStarStore((st) => st.toggleCollect);
+  const hasCollected = useStarStore((st) => st.hasCollected);
+  const starNames = useStarStore((st) => st.starNames);
+  const setName = useStarStore((st) => st.setName);
   const [naming, setNaming] = useState(false);
   const [nameInput, setNameInput] = useState('');
+  // 举报：先选原因再提交，成功后就地折叠（不再用 confirm/alert 打断沉浸）
+  const hidePublicStar = useStarStore((st) => st.hidePublicStar);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportReason, setReportReason] = useState<string>('other');
+  const [reportStatus, setReportStatus] = useState<'idle' | 'sending' | 'done' | 'error'>('idle');
+  const [reportError, setReportError] = useState('');
 
   // 自己的信件或他人公开信件（优先自己的）
   const activeLetter = letter ?? publicStar;
   const isOwn = Boolean(letter);
-  const emotion = activeLetter?.emotion;
+  const emotion: EmotionVector | undefined = activeLetter?.emotion;
+  const sealed = Boolean(letter?.capsuleOpenAt && Date.now() < letter.capsuleOpenAt);
 
   // 回声去重 key（自己的用 emotionId，他人的用 emotion id）
   const echoKeyFor = (type: EchoType): string | null => {
@@ -65,58 +91,75 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
     }
   }, [knowledge]);
 
+  // 这颗星的诗意名字：用户命名 > 知识库名 > 情绪之星
+  const poeticName = starNames[star.id] || knowledge?.knowledge.name || (emotion ? `${EMOTION_LABELS[emotion.type] || '未命名'}之星` : '未命名的星');
+  const distanceLy = (star.distance * 3.262).toFixed(1);
+  const spectrumKey = (star.spectrum || '').trim()[0]?.toUpperCase() || '';
+
   return (
     <div className={s.starPanel}>
-      <button className={s.starPanelClose} onClick={onClose}>✕</button>
-      <div className={s.starPanelId}>HYG-{star.id}</div>
+      <button className={s.starPanelClose} onClick={onClose} title="收起">✕</button>
+
+      {/* 头部：星徽 + 星表编号 + 诗意星名 */}
+      <div className={s.spHead}>
+        <span className={s.spStarIco}>✦</span>
+        <span className={s.spCatalog}>HYG-{star.id}</span>
+        <h4 className={s.spName}>「{poeticName}」</h4>
+        {!isOwn && <span className={s.spSub}>· 来自远方的星穹</span>}
+      </div>
+
+      {/* 情绪 + 匿名标识 */}
       {emotion && (
-        <div className={s.starPanelName}>
-          {EMOTION_LABELS[emotion.type] || '未命名'}之星
-          {!isOwn && <span style={{ fontSize: 12, color: '#5a7090', marginLeft: 8 }}>· 来自远方的星穹</span>}
+        <div className={s.spMeta}>
+          <EmotionTag type={emotion.type} />
+          <span className={s.m}>{isOwn ? '我的恒星' : '匿名星穹'}</span>
+          {sealed && <span className={s.m} style={{ color: 'var(--violet)' }}>⏳ 封印中</span>}
         </div>
       )}
 
+      {/* 恒星参数 + 情绪映射可视化 */}
+      <div className={s.spMeta}>
+        <span className={s.m}>光谱型 <b>{star.spectrum || '—'}</b></span>
+        <span className={s.m}>视星等 <b>{star.magnitude.toFixed(2)}</b></span>
+        <span className={s.m}>距离 <b>{distanceLy} 光年</b></span>
+      </div>
+      {emotion && (
+        <div className={s.spMap}>
+          <span className={s.m}>{EMOTION_LABELS[emotion.type] || '心声'} → {SPECTRUM_WORD[spectrumKey] || '未知光谱'}</span>
+          <span className={s.m}>{intensityWord(emotion.intensity)} → 视星等 {star.magnitude.toFixed(2)}</span>
+          <span className={s.m}>{TIME_FEEL_WORD[emotion.timeFeel] || '就在此刻'} → {distanceLy} 光年</span>
+        </div>
+      )}
+
+      <div className={s.spDivider} />
+
       {/* 信件内容（自己的或他人的匿名内容；儿童科普模式隐藏他人内容） */}
       {activeLetter && (isOwn || !kidMode) && (
-        <div style={{ borderTop: '1px solid rgba(100,140,200,0.12)', padding: '10px 0' }}>
-          {isSpeechSynthesisSupported() && (
+        <div style={{ position: 'relative' }}>
+          {isSpeechSynthesisSupported() && !sealed && (
             <button
+              className={s.spSpeak}
+              style={{ position: 'absolute', right: 0, top: 0 }}
               onClick={() => speak(activeLetter.content)}
               title="朗读这封信"
-              style={{
-                position: 'absolute',
-                right: 24,
-                border: 'none',
-                background: 'transparent',
-                color: '#5a7090',
-                fontSize: 14,
-                cursor: 'pointer',
-                zIndex: 2,
-              }}
             >
               🔊
             </button>
           )}
-          <div
-            style={{
-              fontSize: 13,
-              lineHeight: 1.7,
-              color: '#a0b8d8',
-              fontStyle: 'italic',
-              maxHeight: 96,
-              overflowY: 'auto',
-              wordBreak: 'break-word',
-              paddingRight: 28,
-            }}
-          >
-            “{activeLetter.content}”
-          </div>
+          {sealed ? (
+            <div className={`${s.spLetter} ${s.capsuled}`}>
+              🔒 这封信寄给未来的自己，封印中 ·{' '}
+              {Math.max(0, Math.ceil((letter!.capsuleOpenAt! - Date.now()) / 86400000))} 天后开启
+            </div>
+          ) : (
+            <div className={s.spLetter}>“{activeLetter.content}”</div>
+          )}
         </div>
       )}
 
       {/* 情绪细节（紧贴信件：先懂"你的感受"）（儿童模式隐藏） */}
       {emotion && !kidMode && (
-        <div style={{ fontSize: 11, color: '#4a6080', borderBottom: '1px solid rgba(100,140,200,0.12)', paddingBottom: 12 }}>
+        <div style={{ fontSize: 11, color: 'var(--text-3)', marginTop: 12, letterSpacing: 0.3 }}>
           {TEMP_LABELS[emotion.temperature]} · 强度 {emotion.intensity}/10 · 重量 {emotion.weight}/10 ·{' '}
           {emotion.timeFeel === 'past' ? '回望' : emotion.timeFeel === 'future' ? '展望' : '此刻'}
         </div>
@@ -124,162 +167,67 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
 
       {/* 星光档案：星座/星系/文化知识（自由探索的知识层） */}
       {knowledge && (
-        <div
-          style={{
-            borderTop: '1px solid rgba(100,140,200,0.12)',
-            borderBottom: '1px solid rgba(100,140,200,0.12)',
-            padding: '12px 0',
-            margin: '4px 0 12px',
-            maxHeight: 190,
-            overflowY: 'auto',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: '#ffd79a', letterSpacing: 1 }}>
-              ✦ 星光档案
+        <div className={s.spKnowledge}>
+          <div className={s.spKnowledgeHead}>
+            <span className={s.spKnowledgeTitle}>✦ 星光档案</span>
+            <span className={s.spKnowledgeConst}>
+              {knowledge.knowledge.constellation} · {knowledge.knowledge.constellationEn}
             </span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              {isSpeechSynthesisSupported() && (
-                <button
-                  onClick={() =>
-                    speak(
-                      knowledge.knowledge.name + '。' +
-                      knowledge.knowledge.science + (knowledge.knowledge.mythology ? knowledge.knowledge.mythology : '') +
-                      (knowledge.knowledge.china ? knowledge.knowledge.china : '') +
-                      (knowledge.knowledge.poem ? knowledge.knowledge.poem : ''),
-                    )
-                  }
-                  title="朗读星光档案"
-                  style={{
-                    border: 'none',
-                    background: 'transparent',
-                    color: '#5a7090',
-                    fontSize: 13,
-                    cursor: 'pointer',
-                    padding: 0,
-                  }}
-                >
-                  🔊
-                </button>
-              )}
-              <span style={{ fontSize: 10, color: '#4a6080' }}>
-                {knowledge.knowledge.constellation} · {knowledge.knowledge.constellationEn}
-              </span>
-              <button
-                onClick={() => {
-                  const willCollect = !hasCollected(knowledge.knowledge.name);
-                  toggleCollect(knowledge.knowledge);
-                  track(willCollect ? 'collect_added' : 'collect_removed', { starName: knowledge.knowledge.name });
-                }}
-                style={{
-                  border: '1px solid rgba(255,215,154,0.4)',
-                  background: hasCollected(knowledge.knowledge.name) ? 'rgba(255,215,154,0.2)' : 'transparent',
-                  color: hasCollected(knowledge.knowledge.name) ? '#ffd79a' : '#8a7a5a',
-                  borderRadius: 8,
-                  padding: '2px 8px',
-                  fontSize: 11,
-                  cursor: 'pointer',
-                }}
-                title={hasCollected(knowledge.knowledge.name) ? '已收藏，再点取消' : '收藏到星图百科'}
-              >
-                {hasCollected(knowledge.knowledge.name) ? '✦ 已收藏' : '☆ 收藏'}
-              </button>
-            </div>
+            <button
+              className={`${s.spCollect} ${hasCollected(knowledge.knowledge.name) ? s.on : ''}`}
+              onClick={() => {
+                const willCollect = !hasCollected(knowledge.knowledge.name);
+                toggleCollect(knowledge.knowledge);
+                track(willCollect ? 'collect_added' : 'collect_removed', { starName: knowledge.knowledge.name });
+              }}
+              title={hasCollected(knowledge.knowledge.name) ? '已收藏，再点取消' : '收藏到星图百科'}
+            >
+              {hasCollected(knowledge.knowledge.name) ? '✦ 已收藏' : '☆ 收藏'}
+            </button>
           </div>
-          <div style={{ fontSize: 15, fontWeight: 600, color: '#e8dcc0', marginBottom: 2 }}>
-            {starNames[star.id] || knowledge.knowledge.name}
-            <span style={{ fontSize: 11, fontWeight: 400, color: '#6a7a90', marginLeft: 8 }}>
+          <div className={s.spKName}>
+            {poeticName}
+            <span className={s.en}>
               {starNames[star.id] ? knowledge.knowledge.name + ' · ' : ''}{knowledge.knowledge.westernName}
             </span>
           </div>
-          <div style={{ fontSize: 11, color: '#5a7090', marginBottom: 8 }}>
+          <div className={s.spKMeta}>
             视星等 {knowledge.knowledge.magnitude.toFixed(2)} · 距离 {knowledge.knowledge.distanceLy} 光年 ·{' '}
             {knowledge.knowledge.spectralType}
           </div>
-          <div style={{ fontSize: 12, lineHeight: 1.7, color: '#a0b8d8' }}>
-            <div><b style={{ color: '#8ab8ff' }}>科学档案</b> {knowledge.knowledge.science}</div>
+          <div className={s.spKBody}>
+            <div><b className={s.kSci}>科学档案</b> {knowledge.knowledge.science}</div>
             {knowledge.knowledge.mythology && (
-              <div style={{ marginTop: 6 }}><b style={{ color: '#c8a0ff' }}>神话传说</b> {knowledge.knowledge.mythology}</div>
+              <div className={s.row}><b className={s.kMyth}>神话传说</b> {knowledge.knowledge.mythology}</div>
             )}
             {knowledge.knowledge.china && (
-              <div style={{ marginTop: 6 }}><b style={{ color: '#ffb080' }}>中国星宿</b> {knowledge.knowledge.china}</div>
+              <div className={s.row}><b className={s.kCn}>中国星宿</b> {knowledge.knowledge.china}</div>
             )}
             {knowledge.knowledge.poem && (
-              <div style={{ marginTop: 6, color: '#d0c8a0', fontStyle: 'italic' }}>「{knowledge.knowledge.poem}」</div>
+              <div className={`${s.row} ${s.kPoem}`}>「{knowledge.knowledge.poem}」</div>
             )}
           </div>
-        </div>
-      )}
-
-      {/* 举报（他人星穹：内容安全链路） */}
-      {publicStar && !kidMode && (
-        <div style={{ borderTop: '1px solid rgba(100,140,200,0.12)', paddingTop: 10 }}>
-          <button
-            onClick={() => {
-              if (!window.confirm('确认举报这份星穹内容？举报后管理员将进行审核。')) return;
-              import('../utils/api').then(({ sendReport }) =>
-                sendReport(publicStar.id, 'other')
-                  .then(() => window.alert('已收到举报，我们会尽快审核'))
-                  .catch((e) => window.alert(e.message || '举报失败，请稍后再试')),
-              );
-            }}
-            style={{
-              border: 'none',
-              background: 'transparent',
-              color: '#5a6070',
-              fontSize: 11,
-              cursor: 'pointer',
-              padding: '4px 0',
-            }}
-          >
-            ⚑ 举报该星穹
-          </button>
         </div>
       )}
 
       {/* 命名这颗星（认领感：自由探索的"拥有"维度） */}
       {isOwn && !kidMode && (
-        <div
-          style={{
-            borderTop: '1px solid rgba(100,140,200,0.12)',
-            padding: '10px 0',
-            display: 'flex',
-            gap: 8,
-            alignItems: 'center',
-          }}
-        >
+        <div className={s.spActions}>
           {naming ? (
             <>
               <input
+                className={s.spInput}
                 value={nameInput}
                 onChange={(e) => setNameInput(e.target.value)}
                 placeholder="给它起个名字"
                 maxLength={12}
                 autoFocus
-                style={{
-                  flex: 1,
-                  background: 'rgba(20,30,50,0.6)',
-                  border: '1px solid rgba(100,140,200,0.3)',
-                  borderRadius: 8,
-                  padding: '6px 10px',
-                  color: '#d8e4f4',
-                  fontSize: 12,
-                  outline: 'none',
-                }}
               />
               <button
+                className={s.spMiniBtn}
                 onClick={() => {
                   if (nameInput.trim()) setName(star.id, nameInput.trim());
                   setNaming(false);
-                }}
-                style={{
-                  border: '1px solid rgba(255,215,154,0.4)',
-                  background: 'rgba(255,215,154,0.15)',
-                  color: '#ffd79a',
-                  borderRadius: 8,
-                  padding: '6px 12px',
-                  fontSize: 12,
-                  cursor: 'pointer',
                 }}
               >
                 命名
@@ -287,19 +235,10 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
             </>
           ) : (
             <button
+              className={s.spNameBtn}
               onClick={() => {
                 setNameInput(starNames[star.id] || '');
                 setNaming(true);
-              }}
-              style={{
-                border: '1px dashed rgba(100,140,200,0.35)',
-                background: 'transparent',
-                color: '#7a90b0',
-                borderRadius: 8,
-                padding: '6px 12px',
-                fontSize: 12,
-                cursor: 'pointer',
-                width: '100%',
               }}
             >
               {starNames[star.id] ? `⭐ 已命名：${starNames[star.id]}（点击修改）` : '✏️ 为这颗星命名'}
@@ -309,9 +248,14 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
       )}
 
       {/* 回声（自己或他人的星星；儿童模式隐藏） */}
-      {activeLetter && !kidMode && (
+      {activeLetter && !kidMode && !sealed && (
         <div className={s.echoSection}>
-          <div className={s.echoTitle}>来自远方的回声</div>
+          <div className={s.echoTitle}>
+            来自远方的回声
+            <span className={s.n}>
+              {(Object.values(activeLetter.echoes).reduce((a, b) => a + b, 0))} 条
+            </span>
+          </div>
           <div className={s.echoButtons}>
             {(Object.keys(ECHO_LABELS) as EchoType[]).map((key) => {
               const sent = echoKeyFor(key) ? hasEchoSent(echoKeyFor(key)!) : false;
@@ -319,12 +263,12 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
                 <button
                   key={key}
                   className={s.echoBtn}
-                  style={sent ? { opacity: 0.45, cursor: 'default' } : undefined}
+                  disabled={sent}
                   onClick={() => !sent && onEcho(key)}
                   title={sent ? '你已经回应过这份心情了' : ECHO_LABELS[key]}
                 >
                   {ECHO_LABELS[key]}
-                  <span className={s.echoCount}>{activeLetter.echoes[key]}</span>
+                  <span className={s.cnt}>{activeLetter.echoes[key]}</span>
                 </button>
               );
             })}
@@ -332,53 +276,97 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
         </div>
       )}
 
+      {/* 举报（他人星穹：举报 → 折叠的内容安全闭环） */}
+      {publicStar && !kidMode && (
+        <div className={s.spActions} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+          {reportStatus === 'done' ? (
+            <div className={s.m} style={{ color: 'var(--text-2)' }}>
+              ⚑ 已收到举报，感谢你守护这片星穹
+            </div>
+          ) : reportOpen ? (
+            <div>
+              <div className={s.m} style={{ marginBottom: 8 }}>选择举报原因（匿名提交）</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+                {REPORT_REASONS.map((r) => (
+                  <button
+                    key={r.key}
+                    className={`${s.spMiniBtn} ${reportReason === r.key ? s.on : ''}`}
+                    onClick={() => setReportReason(r.key)}
+                  >
+                    {r.label}
+                  </button>
+                ))}
+              </div>
+              {reportError && (
+                <div className={s.m} style={{ color: '#e07a7a', marginBottom: 8 }}>{reportError}</div>
+              )}
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  className={s.spMiniBtn}
+                  disabled={reportStatus === 'sending'}
+                  onClick={() => {
+                    if (!publicStar) return;
+                    setReportStatus('sending');
+                    setReportError('');
+                    sendReport(publicStar.id, reportReason)
+                      .then(() => {
+                        setReportStatus('done');
+                        // 先让用户看到反馈，再折叠并从本地星穹移除
+                        window.setTimeout(() => {
+                          hidePublicStar(publicStar.id);
+                          onClose();
+                        }, 1200);
+                      })
+                      .catch((e: Error) => {
+                        setReportStatus('error');
+                        setReportError(e.message || '举报失败，请稍后再试');
+                      });
+                  }}
+                >
+                  {reportStatus === 'sending' ? '提交中…' : '提交举报'}
+                </button>
+                <button
+                  className={s.spGhostBtn}
+                  onClick={() => {
+                    setReportOpen(false);
+                    setReportError('');
+                  }}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button className={s.spGhostBtn} onClick={() => setReportOpen(true)}>
+              ⚑ 举报该星穹
+            </button>
+          )}
+        </div>
+      )}
+
       {/* 天文参数（折叠：留给想了解真实宇宙的人） */}
-      <details
-        style={{
-          marginTop: 10,
-          borderTop: '1px solid rgba(100,140,200,0.12)',
-          paddingTop: 8,
-          fontSize: 12,
-          color: '#4a6080',
-          cursor: 'pointer',
-        }}
-      >
-        <summary style={{ outline: 'none', userSelect: 'none' }}>
-          🔭 查看这颗星的真实数据
-        </summary>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px 10px', marginTop: 8 }}>
-          <span>距离</span><span style={{ color: '#7a90b0' }}>{(star.distance * 3.262).toFixed(1)} 光年</span>
-          <span>视星等</span><span style={{ color: '#7a90b0' }}>{star.magnitude.toFixed(2)}</span>
-          <span>光谱型</span><span style={{ color: '#7a90b0' }}>{star.spectrum || '—'}</span>
-          <span>赤经 / 赤纬</span><span style={{ color: '#7a90b0' }}>{star.ra.toFixed(1)}° / {star.dec.toFixed(1)}°</span>
+      <details className={s.spDetails}>
+        <summary>🔭 查看这颗星的真实数据</summary>
+        <div className={s.spDataGrid}>
+          <span>距离</span><span className={s.v}>{(star.distance * 3.262).toFixed(1)} 光年</span>
+          <span>视星等</span><span className={s.v}>{star.magnitude.toFixed(2)}</span>
+          <span>光谱型</span><span className={s.v}>{star.spectrum || '—'}</span>
+          <span>赤经 / 赤纬</span><span className={s.v}>{star.ra.toFixed(1)}° / {star.dec.toFixed(1)}°</span>
         </div>
         {/* 此刻它在天空哪里（P2-1：把"宇宙记得你"讲成人话，默认按北京估算） */}
         {(() => {
           const pos = getSkyPosition(star.ra, star.dec);
           return (
-            <div
-              style={{
-                marginTop: 10,
-                padding: '8px 10px',
-                borderRadius: 10,
-                background: 'rgba(120, 160, 220, 0.08)',
-                border: '1px solid rgba(120, 160, 220, 0.15)',
-                fontSize: 12,
-                lineHeight: 1.6,
-                color: '#9ab0d0',
-              }}
-            >
+            <div className={s.spSkyPos}>
               {pos.altitude > 0 ? (
                 <>
-                  🌌 现在抬头的方向：<b style={{ color: '#d8e4f4' }}>{azimuthToText(pos.azimuth)}方</b>
+                  🌌 现在抬头的方向：<b style={{ color: 'var(--text-1)' }}>{azimuthToText(pos.azimuth)}方</b>
                   ，{altitudeToText(pos.altitude)}。
                 </>
               ) : (
                 <>🌙 这颗星此刻在地平线下，等晚一点，它会在{azimuthToText(pos.azimuth)}方升起。</>
               )}
-              <div style={{ fontSize: 10, color: '#4a6080', marginTop: 2 }}>
-                按北京时间估算 · 真实位置以仰望为准
-              </div>
+              <div className={s.hint}>按北京时间估算 · 真实位置以仰望为准</div>
             </div>
           );
         })()}

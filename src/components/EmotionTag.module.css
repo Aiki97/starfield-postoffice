@@ -1,0 +1,22 @@
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--text-2);
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.sm { font-size: 10.5px; padding: 3px 9px; }
+.md { font-size: 12px; padding: 5px 12px; }
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 6px currentColor;
+  flex: none;
+}

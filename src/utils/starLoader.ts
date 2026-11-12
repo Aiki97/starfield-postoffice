@@ -1,22 +1,24 @@
 /**
  * 星表渐进式加载器
- * 
- * 策略：
- * 1. 优先加载 stars.bin（Float32Array 二进制，~4 MB）
- * 2. 先加载亮星（mag < 4），立即通过回调写入 store
- * 3. 暗星异步分批解析（主线程 requestAnimationFrame），每批回调
- * 4. 降级方案：回退到 CSV 解析
- * 
+ *
+ * 星表按视星等拆成两个二进制文件（见 scripts/split-stars-mag.mjs）：
+ * 1. stars-visible.bin：mag < 6.0 的 4,993 颗肉眼可见星（约 234 KB），首屏必下
+ * 2. stars-deep.bin：其余 78,300 颗暗星（约 3.58 MB），首屏渲染完成后空闲时再下
+ *
+ * 暗星分批解析（requestAnimationFrame，每批 2000 颗）并回调，避免长任务卡住渲染。
+ * 深空表加载失败只降级为「只有可见星」，不影响主流程。
+ *
  * 注意：不使用 Web Worker 以避免灵光平台 CDN 跨域限制
- * 暗星通过 requestAnimationFrame 分批处理，每批 2000 颗，保证 UI 不卡顿
  */
 
 import type { StarData } from './parseHYG';
 import { xhrFetch } from './fetchWrapper';
+import { absoluteMagnitude } from './emotionCore';
 
 const FLOATS_PER_STAR = 12;
-const BRIGHT_STAR_MAG_THRESHOLD = 4.0;
 const DIM_BATCH_SIZE = 2000; // 每批解析暗星数量（requestAnimationFrame 批次）
+const VISIBLE_BIN_URL = new URL('../assets/stars-visible.bin', import.meta.url).href;
+const DEEP_BIN_URL = new URL('../assets/stars-deep.bin', import.meta.url).href;
 
 export interface LoadProgress {
   phase: 'loading' | 'bright' | 'dim' | 'complete';
@@ -28,118 +30,104 @@ export interface LoadProgress {
 type ProgressCallback = (progress: LoadProgress) => void;
 type StarsCallback = (stars: StarData[]) => void;
 
+/** 下载并解析一个星表二进制文件 */
+const fetchStarFloat32 = async (url: string): Promise<Float32Array> => {
+  const response = await xhrFetch(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return new Float32Array(await response.arrayBuffer());
+};
+
+/** 把二进制片段解析成 StarData */
+const parseStarAt = (data: Float32Array, idx: number): StarData => {
+  const offset = idx * FLOATS_PER_STAR;
+  const magnitude = data[offset + 6];
+  const distance = data[offset + 11];
+  return {
+    position: [data[offset], data[offset + 1], data[offset + 2]] as [number, number, number],
+    color: [data[offset + 3], data[offset + 4], data[offset + 5]] as [number, number, number],
+    magnitude,
+    bv: data[offset + 7],
+    id: data[offset + 8],
+    ra: data[offset + 9],
+    dec: data[offset + 10],
+    distance,
+    // stars.bin 不存绝对星等，用 m 与距离反推（旧代码固定 0，会让本地兜底匹配系统性偏暗）
+    absMagnitude: absoluteMagnitude(magnitude, distance),
+    spectrum: '',
+  };
+};
+
+/** 在浏览器空闲时启动（不支持 requestIdleCallback 时退回 setTimeout） */
+const whenIdle = (fn: () => void) => {
+  const ric = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+  if (ric) ric(fn, { timeout: 2000 });
+  else setTimeout(fn, 200);
+};
+
 /**
  * 从二进制文件渐进式加载星表
- * onStars: 每批星数据就绪时回调（亮星→暗星批次）
+ * onStars: 每批星数据就绪时回调（可见星 → 暗星批次）
  */
 export const loadStarsBinary = async (
   onProgress?: ProgressCallback,
   onStars?: StarsCallback,
 ): Promise<StarData[]> => {
-  const binUrl = new URL('../assets/stars.bin', import.meta.url).href;
-  
   onProgress?.({ phase: 'loading', loaded: 0, total: 0, percent: 0 });
-  
-  // 1. 下载二进制文件
-  const response = await xhrFetch(binUrl);
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  
-  const arrayBuffer = await response.arrayBuffer();
-  const data = new Float32Array(arrayBuffer);
-  const totalStars = Math.floor(data.length / FLOATS_PER_STAR);
-  
-  onProgress?.({ phase: 'loading', loaded: 0, total: totalStars, percent: 0 });
-  
-  // 2. 先找出亮星索引（mag < 4）
-  const brightIndices: number[] = [];
-  const dimIndices: number[] = [];
-  
-  for (let i = 0; i < totalStars; i++) {
-    const mag = data[i * FLOATS_PER_STAR + 6];
-    if (mag < BRIGHT_STAR_MAG_THRESHOLD) {
-      brightIndices.push(i);
-    } else {
-      dimIndices.push(i);
-    }
-  }
-  
-  
+
+  // 1. 只下可见星：首屏 234 KB，解析后立即回调
+  const visibleData = await fetchStarFloat32(VISIBLE_BIN_URL);
+  const visibleCount = Math.floor(visibleData.length / FLOATS_PER_STAR);
   const allStars: StarData[] = [];
-  
-  // 3. 解析一颗星
-  const parseStar = (idx: number): StarData => {
-    const offset = idx * FLOATS_PER_STAR;
-    return {
-      position: [data[offset], data[offset + 1], data[offset + 2]] as [number, number, number],
-      color: [data[offset + 3], data[offset + 4], data[offset + 5]] as [number, number, number],
-      magnitude: data[offset + 6],
-      bv: data[offset + 7],
-      id: data[offset + 8],
-      ra: data[offset + 9],
-      dec: data[offset + 10],
-      distance: data[offset + 11],
-      absMagnitude: 0,
-      spectrum: '',
-    };
-  };
-  
-  // 4. 解析亮星（主线程同步，数量少不会卡）
-  for (const idx of brightIndices) {
-    allStars.push(parseStar(idx));
+  for (let i = 0; i < visibleCount; i++) {
+    allStars.push(parseStarAt(visibleData, i));
   }
-  
-  // 立即回调亮星数据
+
   onStars?.([...allStars]);
-  
-  onProgress?.({ 
-    phase: 'bright', 
-    loaded: brightIndices.length, 
-    total: totalStars, 
-    percent: Math.round((brightIndices.length / totalStars) * 100) 
-  });
-  
-  // 5. 使用 requestAnimationFrame 分批解析暗星，避免阻塞 UI
-  return new Promise((resolve) => {
-    let dimLoaded = 0;
-    let dimCursor = 0; // 当前已处理的暗星索引位置
-    
+  onProgress?.({ phase: 'bright', loaded: visibleCount, total: visibleCount, percent: 100 });
+
+  // 2. 深空星表等到空闲再下，失败不影响可见星
+  let deepData: Float32Array;
+  try {
+    await new Promise<void>((resolve) => whenIdle(resolve));
+    deepData = await fetchStarFloat32(DEEP_BIN_URL);
+  } catch {
+    return allStars;
+  }
+
+  const deepCount = Math.floor(deepData.length / FLOATS_PER_STAR);
+  const totalStars = visibleCount + deepCount;
+
+  // 3. 分批解析暗星，每批回调一次
+  await new Promise<void>((resolve) => {
+    let cursor = 0;
+
     const processBatch = () => {
-      const batchEnd = Math.min(dimCursor + DIM_BATCH_SIZE, dimIndices.length);
+      const batchEnd = Math.min(cursor + DIM_BATCH_SIZE, deepCount);
       const batchStars: StarData[] = [];
-      
-      // 解析当前批次
-      for (let i = dimCursor; i < batchEnd; i++) {
-        const star = parseStar(dimIndices[i]);
+
+      for (let i = cursor; i < batchEnd; i++) {
+        const star = parseStarAt(deepData, i);
         allStars.push(star);
         batchStars.push(star);
       }
-      
-      dimLoaded += (batchEnd - dimCursor);
-      dimCursor = batchEnd;
-      
-      const totalLoaded = brightIndices.length + dimLoaded;
-      
-      // 每批暗星回调
+
+      cursor = batchEnd;
       onStars?.(batchStars);
-      
-      onProgress?.({ 
-        phase: dimLoaded >= dimIndices.length ? 'complete' : 'dim',
-        loaded: totalLoaded, 
-        total: totalStars, 
-        percent: Math.round((totalLoaded / totalStars) * 100) 
+      onProgress?.({
+        phase: cursor >= deepCount ? 'complete' : 'dim',
+        loaded: visibleCount + cursor,
+        total: totalStars,
+        percent: Math.round(((visibleCount + cursor) / totalStars) * 100),
       });
-      
-      if (dimLoaded >= dimIndices.length) {
-        resolve(allStars);
-      } else {
-        // 下一帧继续解析下一批
-        requestAnimationFrame(processBatch);
-      }
+
+      if (cursor >= deepCount) resolve();
+      else requestAnimationFrame(processBatch);
     };
-    
-    // 开始分批解析暗星
+
     requestAnimationFrame(processBatch);
   });
+
+  return allStars;
 };
 
 /**

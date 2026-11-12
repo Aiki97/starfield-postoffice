@@ -9,6 +9,7 @@ import { useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useStarStore } from '../store/starStore';
+import { latestPerStar } from '../utils/starGlow';
 
 const EMOTION_COLOR: Record<string, string> = {
   longing: '#ff9d6f',
@@ -52,7 +53,7 @@ export const PublicStarGlows = () => {
 
   // 挑几颗能找到位置的他人的星（按最新排序）
   const items = useMemo(() => {
-    const positioned = publicStars
+    const positioned = latestPerStar(publicStars)
       .map((p) => ({ p, star: stars.find((s) => s.id === p.starId) }))
       .filter((x): x is { p: (typeof publicStars)[number]; star: NonNullable<typeof x.star> } => !!x.star)
       .sort((a, b) => b.p.createdAt - a.p.createdAt)

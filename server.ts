@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 星穹邮局 · 本地后端服务器（数据层已抽象到 server/db.ts）
  *
  * 数据持久化双模式（MYSQL_ENABLED 切换）：
@@ -26,7 +26,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { createDb, type UnifiedDb } from './server/db';
 import { checkContent } from './server/sensitive';
 import {
-  normalizeTelemetry,
+  normalizeTelemetryBatch,
   encryptContent,
   decryptContent,
   shouldEncrypt,
@@ -35,7 +35,9 @@ import { securityHeaders, adminGuard, getSecurityStatus } from './server/securit
 import {
   analyzeEmotionLocal,
   buildMatchTargets,
-  pickDistributedStar,
+  pickAnchoredStar,
+  normalizeEmotionType,
+  emotionResonanceBand,
   emotionReplyText,
   type EmotionResult,
 } from './src/utils/emotionCore';
@@ -44,6 +46,7 @@ import { detectCrisis } from './server/crisis';
 import { ensureCareGuidance } from './server/careGuidance';
 import { computeMoodTrend, type EmotionRecord } from './server/emotionalTrend';
 import { consult, type ConsultContext } from './server/consult';
+import { starPositionFrom, starColorFromBv, withStarVisuals } from './server/starMath';
 
 // 本地开发：加载 .env（Node ≥20.12 原生支持；生产环境由平台注入环境变量，无 .env 时静默跳过）
 try {
@@ -77,7 +80,13 @@ const DEFAULT_ALLOWED_ORIGINS = [
 ];
 const EXTRA_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
-const ALLOWED_ORIGINS: (string | RegExp)[] = [...DEFAULT_ALLOWED_ORIGINS, ...EXTRA_ORIGINS];
+// 端口可配（PORT）：同源请求也会带 Origin 头，必须把当前端口视为合法来源
+const ALLOWED_ORIGINS: (string | RegExp)[] = [
+  ...DEFAULT_ALLOWED_ORIGINS,
+  `http://localhost:${PORT}`,
+  `http://127.0.0.1:${PORT}`,
+  ...EXTRA_ORIGINS,
+];
 
 const isOriginAllowed = (origin: string | undefined): boolean => {
   if (!origin) return true;
@@ -166,6 +175,14 @@ let db: UnifiedDb;
 /** 星表坐标列名（MySQL 的 DEC 是保留字，改用 decl） */
 const starCol = () => (db.isMysql ? 'decl' : '"dec"');
 
+/** 飞行剩余秒数（两种方言的时间函数不同；仅飞行中的信有意义，其余固定 0） */
+const flightRemainingExpr = () => {
+  const raw = db.isMysql
+    ? `TIMESTAMPDIFF(SECOND, NOW(), DATE_ADD(e.created_at, INTERVAL ${FLIGHT_MINUTES} MINUTE))`
+    : `CAST((julianday(e.created_at, '+${FLIGHT_MINUTES} minutes') - julianday('now')) * 86400 AS INTEGER)`;
+  return `CASE WHEN e.status = 'in_flight' THEN ${raw} ELSE 0 END`;
+};
+
 /** 建表 DDL（按方言） */
 const SCHEMA_SQLITE = `
   CREATE TABLE IF NOT EXISTS star_index (
@@ -176,13 +193,7 @@ const SCHEMA_SQLITE = `
     magnitude   REAL NOT NULL,
     abs_mag     REAL,
     bv          REAL,
-    spectrum    TEXT,
-    x           REAL NOT NULL,
-    y           REAL NOT NULL,
-    z           REAL NOT NULL,
-    color_r     REAL NOT NULL DEFAULT 1.0,
-    color_g     REAL NOT NULL DEFAULT 1.0,
-    color_b     REAL NOT NULL DEFAULT 1.0
+    spectrum    TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_star_mag ON star_index (magnitude);
   CREATE INDEX IF NOT EXISTS idx_star_bv ON star_index (bv);
@@ -199,7 +210,11 @@ const SCHEMA_SQLITE = `
     valence       INTEGER NOT NULL DEFAULT 5,
     arousal       INTEGER NOT NULL DEFAULT 5,
     dominance     INTEGER NOT NULL DEFAULT 5,
-    is_public     INTEGER NOT NULL DEFAULT 1,
+    is_public     INTEGER NOT NULL DEFAULT 0,
+    status        VARCHAR(20) NOT NULL DEFAULT 'visible',
+    risk          INTEGER NOT NULL DEFAULT 0,
+    content_hash  TEXT,
+    seed          TEXT,
     match_note    TEXT,
     comfort       TEXT,
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
@@ -262,10 +277,6 @@ const SCHEMA_MYSQL = `
     abs_mag     DOUBLE,
     bv          DOUBLE,
     spectrum    VARCHAR(10),
-    x DOUBLE NOT NULL, y DOUBLE NOT NULL, z DOUBLE NOT NULL,
-    color_r DOUBLE NOT NULL DEFAULT 1.0,
-    color_g DOUBLE NOT NULL DEFAULT 1.0,
-    color_b DOUBLE NOT NULL DEFAULT 1.0,
     KEY idx_star_mag (magnitude),
     KEY idx_star_bv (bv)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -282,7 +293,11 @@ const SCHEMA_MYSQL = `
     valence       INT NOT NULL DEFAULT 5,
     arousal       INT NOT NULL DEFAULT 5,
     dominance     INT NOT NULL DEFAULT 5,
-    is_public     TINYINT NOT NULL DEFAULT 1,
+    is_public     TINYINT NOT NULL DEFAULT 0,
+    status        VARCHAR(20) NOT NULL DEFAULT 'visible',
+    risk          TINYINT NOT NULL DEFAULT 0,
+    content_hash  CHAR(64),
+    seed          VARCHAR(128),
     match_note    TEXT,
     comfort       TEXT,
     created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -332,11 +347,170 @@ const SCHEMA_MYSQL = `
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 `;
 
+/** 公开信件的飞行时长（分钟）：抵达前仅作者可见，给审核与举报留出窗口 */
+const FLIGHT_MINUTES = Math.max(0, parseInt(process.env.LETTER_FLIGHT_MINUTES || '72', 10));
+/** 单个用户同时处于飞行中的公开信件上限 */
+const MAX_IN_FLIGHT = 3;
+/** 同一用户重复投递完全相同内容的抑制窗口（分钟） */
+const DUPLICATE_WINDOW_MINUTES = Math.max(1, parseInt(process.env.DUPLICATE_WINDOW_MINUTES || '30', 10));
+/** 内存中的已占用星 id：EADSM 一信一星，落库前先占位，失败回滚 */
+let claimedStarIds = new Set<number>();
+
+/** 从库里装载星位占用表（启动/快照恢复后调用） */
+const loadStarClaims = async () => {
+  const rows = await db.queryAll<{ star_id: number }>('SELECT star_id FROM emotions');
+  claimedStarIds = new Set(rows.map((r) => Number(r.star_id)).filter((id) => Number.isFinite(id)));
+};
+
+/** 内容指纹：用于幂等去重，服务端有明文时计算，不额外保存正文 */
+const contentFingerprint = (text: string): string =>
+  crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+
+/** 解密后的内容是否可安全展示（无密钥/密钥轮换时不要把密文当正文发出去） */
+const isReadableLetter = (stored: unknown, plain: string): boolean => {
+  const raw = String(stored ?? '');
+  if (!raw.startsWith('enc:v1:')) return true;
+  return plain !== raw && plain !== '[内容解密失败]';
+};
+
+/** 由已存情绪维度计算共鸣频段（不读正文，历史旧标签也先归一化） */
+const resonanceOf = (row: Record<string, unknown>): string => {
+  const temp = row.temperature === 'warm' || row.temperature === 'cold' ? row.temperature : 'neutral';
+  const time = row.time_feel === 'past' || row.time_feel === 'future' ? row.time_feel : 'present';
+  return emotionResonanceBand({
+    type: normalizeEmotionType(row.emotion_type),
+    temperature: temp,
+    weight: Number(row.weight) || 3,
+    timeFeel: time,
+    intensity: Number(row.intensity) || 5,
+    valence: Number(row.valence) || 5,
+    arousal: Number(row.arousal) || 5,
+    dominance: Number(row.dominance) || 5,
+  });
+};
+
+/** 把飞行到点的信转为公开（按读取时机懒惰结算 + 每分钟兜底） */
+let promotingArrived = false;
+const promoteArrivedLetters = async () => {
+  // 读接口与定时器可能同时触发：单进程内串行化，避免同一封信广播两次流星
+  if (promotingArrived) return;
+  promotingArrived = true;
+  try {
+    const cutoff = db.isMysql
+      ? `DATE_SUB(NOW(), INTERVAL ${FLIGHT_MINUTES} MINUTE)`
+      : `datetime('now', '-${FLIGHT_MINUTES} minutes')`;
+    // 先取出即将抵达的信，转公开时广播流星（只带星 id 与情绪类型，不带正文）
+    const arrived = await db.queryAll<{ id: number; star_id: number; emotion_type: string }>(
+      `SELECT id, star_id, emotion_type FROM emotions WHERE status = 'in_flight' AND created_at <= ${cutoff}`,
+    );
+    if (arrived.length === 0) return;
+    await db.run(`UPDATE emotions SET status = 'visible' WHERE status = 'in_flight' AND created_at <= ${cutoff}`);
+    for (const row of arrived) {
+      liveBroadcast?.({
+        type: 'shootingstar',
+        starId: row.star_id,
+        emotion: row.emotion_type,
+        ts: Date.now(),
+      });
+    }
+  } finally {
+    promotingArrived = false;
+  }
+};
+
+/**
+ * 启动时安全修复（幂等，只隐藏不删除）：
+ * 1. 历史公开信命中危机关键词 → 立即转「仅自己可见」，避免自伤内容出现在公共星穹；
+ * 2. 为可读信件补齐 content_hash，用于后续幂等去重；
+ * 3. 无密钥/密钥轮换导致无法解密的信不在这里处理，读取层会过滤，绝不把密文当正文展示。
+ */
+const repairLetterSafety = async () => {
+  const canDecrypt = shouldEncrypt();
+  const where = canDecrypt ? '1=1' : "content NOT LIKE 'enc:v1:%'";
+  const rows = await db.queryAll<{ id: number; content: string; emotion_type: string; content_hash: string | null; risk: number; is_public: number }>(
+    `SELECT id, content, emotion_type, content_hash, risk, is_public FROM emotions WHERE ${where}`,
+  );
+  let hidden = 0;
+  let hashed = 0;
+  let normalized = 0;
+  for (const row of rows) {
+    const plain = decryptContent(String(row.content));
+    if (!isReadableLetter(row.content, plain)) continue;
+    if (detectCrisis(plain) && (Number(row.is_public) === 1 || Number(row.risk) !== 1)) {
+      await db.run('UPDATE emotions SET is_public = 0, risk = 1 WHERE id = ?', [row.id]);
+      hidden++;
+    }
+    if (!row.content_hash) {
+      await db.run('UPDATE emotions SET content_hash = ? WHERE id = ?', [contentFingerprint(plain), row.id]);
+      hashed++;
+    }
+    const type = normalizeEmotionType(row.emotion_type);
+    if (type !== row.emotion_type) {
+      await db.run('UPDATE emotions SET emotion_type = ? WHERE id = ?', [type, row.id]);
+      normalized++;
+    }
+  }
+  if (hidden || hashed || normalized) {
+    console.log(`🛡️ [safety] 危机公开信转私密 ${hidden} 封，补齐内容指纹 ${hashed} 条，归一化旧情绪 ${normalized} 条`);
+  }
+};
+
+/**
+ * star_index 瘦身迁移：旧库带 x/y/z/color_r/g/b 六列，均可由 ra/dec/bv 推导。
+ * SQLite（sql.js）不支持 DROP COLUMN，用「建新表 → 按 id 全量复制 → 换名」无损迁移；
+ * 外键先关闭，迁移完成后重新开启并用 foreign_key_check 复核。
+ */
+const migrateStarIndex = async (): Promise<void> => {
+  if (db.isMysql) {
+    for (const col of ['x', 'y', 'z', 'color_r', 'color_g', 'color_b']) {
+      try { await db.execMulti(`ALTER TABLE star_index DROP COLUMN ${col}`); } catch { /* 已删或版本不支持 */ }
+    }
+    return;
+  }
+  const columns = await db.queryAll<{ name: string }>('PRAGMA table_info(star_index)');
+  if (!columns.some((c) => c.name === 'x')) return;
+
+  await db.execMulti('PRAGMA foreign_keys = OFF');
+  try {
+    await db.execMulti(`
+      BEGIN;
+      CREATE TABLE star_index_slim (
+        id          INTEGER PRIMARY KEY,
+        ra          REAL NOT NULL,
+        "dec"       REAL NOT NULL,
+        distance    REAL NOT NULL,
+        magnitude   REAL NOT NULL,
+        abs_mag     REAL,
+        bv          REAL,
+        spectrum    TEXT
+      );
+      INSERT INTO star_index_slim (id, ra, "dec", distance, magnitude, abs_mag, bv, spectrum)
+        SELECT id, ra, "dec", distance, magnitude, abs_mag, bv, spectrum FROM star_index;
+      DROP TABLE star_index;
+      ALTER TABLE star_index_slim RENAME TO star_index;
+      CREATE INDEX IF NOT EXISTS idx_star_mag ON star_index (magnitude);
+      CREATE INDEX IF NOT EXISTS idx_star_bv ON star_index (bv);
+      COMMIT;
+    `);
+  } catch (e) {
+    try { await db.execMulti('ROLLBACK'); } catch { /* 事务可能已随错误结束 */ }
+    throw e;
+  } finally {
+    await db.execMulti('PRAGMA foreign_keys = ON');
+  }
+  // 重建后旧表页仍在 freelist 里，不 VACUUM 文件反而会变大（12.5 MB → 18 MB）
+  await db.execMulti('VACUUM');
+  const broken = await db.queryAll('PRAGMA foreign_key_check');
+  if (broken.length > 0) console.warn(`⚠️ [db] star_index 迁移后存在 ${broken.length} 条外键异常`);
+  console.log('🧱 [db] star_index 已瘦身：移除 x/y/z/color 冗余列');
+};
+
 const initDB = async () => {
   db = createDb();
   await db.init();
 
   await db.execMulti(db.isMysql ? SCHEMA_MYSQL : SCHEMA_SQLITE);
+  await migrateStarIndex();
 
   // sql.js 旧库迁移：补 VAD 列（MySQL schema 新建即含）
   if (!db.isMysql) {
@@ -347,12 +521,49 @@ const initDB = async () => {
     try { await db.execMulti('ALTER TABLE emotions ADD COLUMN comfort TEXT'); } catch { /* 已存在 */ }
   }
 
+  // 旧库补「信件飞行状态」列（两种方言都可能缺）
+  try {
+    await db.execMulti("ALTER TABLE emotions ADD COLUMN status VARCHAR(20) NOT NULL DEFAULT 'visible'");
+  } catch { /* 已存在 */ }
+
+  // 旧库补「风险标记 / 内容指纹 / 锚定种子」列（MySQL 的 TEXT 不能直接建索引）
+  try {
+    await db.execMulti(db.isMysql
+      ? 'ALTER TABLE emotions ADD COLUMN risk TINYINT NOT NULL DEFAULT 0'
+      : 'ALTER TABLE emotions ADD COLUMN risk INTEGER NOT NULL DEFAULT 0');
+  } catch { /* 已存在 */ }
+  try {
+    await db.execMulti(db.isMysql
+      ? 'ALTER TABLE emotions ADD COLUMN content_hash CHAR(64)'
+      : 'ALTER TABLE emotions ADD COLUMN content_hash TEXT');
+  } catch { /* 已存在 */ }
+  try {
+    await db.execMulti('ALTER TABLE emotions ADD COLUMN seed VARCHAR(128)');
+  } catch { /* 已存在 */ }
+
+  // 内容指纹索引必须等 content_hash 列补完再建（旧库 DDL 里没有该列）
+  if (db.isMysql) {
+    // MySQL 不支持 CREATE INDEX IF NOT EXISTS：重复创建报 1061，忽略即可
+    try { await db.execMulti('CREATE INDEX idx_emotions_hash ON emotions (user_id, content_hash)'); } catch { /* 已存在 */ }
+  } else {
+    try { await db.execMulti('CREATE INDEX IF NOT EXISTS idx_emotions_hash ON emotions (user_id, content_hash)'); } catch { /* 已存在 */ }
+  }
+
   const count = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM star_index');
   if (count && count.cnt > 0) {
     console.log(`📊 星表已加载：${count.cnt.toLocaleString()} 颗恒星`);
   } else {
     await importStarCatalog();
   }
+  // 清理历史库里的太阳行（HYG id=0，ra/dec/dist 全为 0，会落在观察者原点）
+  await db.run('DELETE FROM star_index WHERE id = 0 AND distance = 0');
+  // 历史数据安全修复（危机公开信转私密 + 补齐内容指纹）
+  await repairLetterSafety();
+  // 一信一星：装载已占用星位
+  await loadStarClaims();
+  // 到点的信先转公开，再启动周期检查（飞行中的信只有作者可见）
+  await promoteArrivedLetters();
+  setInterval(() => { promoteArrivedLetters().catch(() => {}); }, 60_000).unref();
   db.saveNow();
 };
 
@@ -399,11 +610,12 @@ const importStarCatalog = async () => {
     const dec = parseFloat(cols[idxMap['dec']]) || 0;
     const dist = parseFloat(cols[idxMap['dist']]) || 0;
     const absMag = parseFloat(cols[idxMap['absmag']]) || 0;
+    // 跳过太阳：HYG 的 id=0 行 ra/dec/dist 全为 0，会把一颗伪星钉在观察者原点
+    if (id === 0 || dist === 0) { skipped++; continue; }
     const bv = parseFloat(cols[idxMap['ci']]);
     const spectrum = cols[idxMap['spect']] || '';
-    const [cr, cg, cb] = bvToRGBFallback(isNaN(bv) ? 0.5 : bv);
 
-    rows.push([id, ra, dec, dist, mag, absMag, isNaN(bv) ? 0.5 : bv, spectrum, x, y, z, cr, cg, cb]);
+    rows.push([id, ra, dec, dist, mag, absMag, isNaN(bv) ? 0.5 : bv, spectrum]);
 
     // 分批入库，控制内存
     if (rows.length >= 20000) {
@@ -416,26 +628,6 @@ const importStarCatalog = async () => {
   console.log(`✅ 星表导入完成：共 ${lines.length} 行，跳过 ${skipped.toLocaleString()} 颗暗星/无效行`);
 };
 
-const bvToRGBFallback = (bv: number): [number, number, number] => {
-  let r: number, g: number, b: number;
-  if (bv < -0.4) bv = -0.4;
-  if (bv > 2.0) bv = 2.0;
-  if (bv >= -0.4 && bv < 0.0) {
-    const t = (bv + 0.4) / 0.4;
-    r = 0.61 + 0.39 * t; g = 0.69 + 0.31 * t; b = 1.0;
-  } else if (bv >= 0.0 && bv < 0.4) {
-    const t = bv / 0.4;
-    r = 1.0; g = 1.0 - 0.31 * t; b = 1.0 - 0.69 * t;
-  } else if (bv >= 0.4 && bv < 1.0) {
-    const t = (bv - 0.4) / 0.6;
-    r = 1.0; g = 0.69 - 0.29 * t; b = 0.31 - 0.15 * t;
-  } else {
-    const t = (bv - 1.0) / 1.0;
-    r = 1.0 - 0.39 * t; g = 0.4 - 0.3 * t; b = 0.16 - 0.06 * t;
-  }
-  return [r, g, b];
-};
-
 // ============================================================
 // AI 情绪分析（GLM → DeepSeek → 本地规则引擎）
 // 统一入口在 server/aiAnalyze.ts，这里只负责接线与降级
@@ -445,32 +637,48 @@ const bvToRGBFallback = (bv: number): [number, number, number] => {
 // 情绪 → 恒星匹配
 // ============================================================
 
-const matchStarInDB = async (emotion: EmotionResult) => {
+/**
+ * 情绪 → 恒星（EADSM v1）
+ * 候选池固定为「目标星等 ±3、按视星等升序」的前 6000 颗，保证同一 seed 可复现；
+ * 已被占用的星直接跳过，实现一信一星。
+ */
+const matchStarInDB = async (emotion: EmotionResult, seed: string) => {
   const targets = buildMatchTargets(emotion);
   const stars = await db.queryAll<Record<string, unknown>>(
-    `SELECT * FROM star_index WHERE magnitude BETWEEN ? AND ? ORDER BY ABS(magnitude - ?) ASC LIMIT 3000`,
-    [targets.targetMag - 3, targets.targetMag + 3, targets.targetMag]
+    `SELECT id, ra, ${starCol()}, distance, magnitude, abs_mag, bv, spectrum
+     FROM star_index
+     WHERE magnitude BETWEEN ? AND ?
+     ORDER BY magnitude ASC, id ASC
+     LIMIT 6000`,
+    [targets.targetMag - 3, targets.targetMag + 3],
   );
 
-  if (stars.length === 0) {
-    // 方言：SQLite 用 RANDOM()，MySQL 用 RAND()
-    const randFn = db.isMysql ? 'RAND()' : 'RANDOM()';
-    return db.queryOne<Record<string, unknown>>(`SELECT * FROM star_index ORDER BY ${randFn} LIMIT 1`);
-  }
+  if (stars.length === 0) return null;
 
-  const best = pickDistributedStar(
-    stars.map((s) => ({
-      _raw: s,
-      bv: (s.bv as number) || 0.5,
-      magnitude: s.magnitude as number,
-      absMagnitude: (s.abs_mag as number) || 5,
-      distance: (s.distance as number) || 0,
-      // 情绪 → 屏幕方位选星：把真实坐标带给匹配器（x=右/左，y=上/下）
-      position: [Number(s.x) || 0, Number(s.y) || 0, Number(s.z) || 0] as [number, number, number],
-    })),
+  const anchored = pickAnchoredStar(
+    stars.map((s) => {
+      const magnitude = Number(s.magnitude) || 0;
+      const distance = Number(s.distance) || 0;
+      const absMag = s.abs_mag == null ? null : Number(s.abs_mag);
+      return {
+        _raw: s,
+        id: Number(s.id),
+        bv: Number(s.bv) || 0.5,
+        magnitude,
+        // 历史库缺绝对星等时用 m 与距离反推，避免固定值把匹配拉偏
+        absMagnitude: absMag == null || !Number.isFinite(absMag) ? magnitude - 5 * Math.log10(Math.max(distance, 1) / 10) : absMag,
+        distance,
+        // 情绪 → 屏幕方位选星：坐标由 ra/dec/distance 现算，不再单独入库（x=右/左，y=上/下）
+        position: starPositionFrom(Number(s.ra) || 0, Number(s[db.isMysql ? 'decl' : 'dec']) || 0, distance),
+      };
+    }),
     targets,
+    seed,
+    claimedStarIds,
   );
-  return best ? (best as unknown as { _raw: Record<string, unknown> })._raw : null;
+
+  if (!anchored) return null;
+  return { star: (anchored.star as unknown as { _raw: Record<string, unknown> })._raw, anchor: anchored };
 };
 
 // ============================================================
@@ -513,12 +721,12 @@ const DEMO_LETTERS = [
 const BUSINESS_TABLES = ['emotions', 'echoes', 'reports', 'telemetry', 'phq9_scores', 'feedback'];
 /** 各表允许写入的列白名单：恢复文件即使被伪造，列名也不进入 SQL 拼接 */
 const RESTORE_COLUMNS: Record<string, Set<string>> = {
-  emotions: new Set(['user_id', 'star_id', 'content', 'emotion_type', 'temperature', 'weight', 'time_feel', 'intensity', 'valence', 'arousal', 'dominance', 'is_public', 'match_note', 'comfort', 'created_at']),
-  echoes: new Set(['emotion_id', 'user_id', 'echo_type', 'created_at']),
-  reports: new Set(['emotion_id', 'user_id', 'reason', 'created_at']),
-  telemetry: new Set(['event', 'uid_hash', 'meta', 'created_at']),
-  phq9_scores: new Set(['user_id', 'total', 'level', 'self_harm', 'created_at']),
-  feedback: new Set(['user_id', 'mood_before', 'mood_after', 'comment', 'created_at']),
+  emotions: new Set(['id', 'user_id', 'star_id', 'content', 'emotion_type', 'temperature', 'weight', 'time_feel', 'intensity', 'valence', 'arousal', 'dominance', 'is_public', 'status', 'risk', 'content_hash', 'seed', 'match_note', 'comfort', 'created_at']),
+  echoes: new Set(['id', 'emotion_id', 'user_id', 'echo_type', 'created_at']),
+  reports: new Set(['id', 'emotion_id', 'user_id', 'reason', 'created_at']),
+  telemetry: new Set(['id', 'event', 'uid_hash', 'meta', 'created_at']),
+  phq9_scores: new Set(['id', 'user_id', 'total', 'level', 'self_harm', 'created_at']),
+  feedback: new Set(['id', 'user_id', 'mood_before', 'mood_after', 'comment', 'created_at']),
 };
 const restoreSnapshot = async (tables: Record<string, unknown[]>): Promise<void> => {
   // 先清空（按外键依赖反向删）
@@ -533,8 +741,9 @@ const restoreSnapshot = async (tables: Record<string, unknown[]>): Promise<void>
     const first = rows[0];
     const allowed = RESTORE_COLUMNS[t];
     if (!allowed) continue;
-    // id 自增让 DB 重新分配；列名必须命中白名单，杜绝 SQL 拼接注入
-    const cols = Object.keys(first).filter((k) => k !== 'id' && allowed.has(k));
+    // 保留 id：echoes/reports 用 emotion_id 关联，重新分配会让回声与举报错挂到别的信
+    // 列名必须命中白名单，杜绝 SQL 拼接注入
+    const cols = Object.keys(first).filter((k) => allowed.has(k));
     if (cols.length === 0) continue;
     const ph = cols.map(() => '?').join(',');
     const sql = `INSERT INTO ${t} (${cols.join(',')}) VALUES (${ph})`;
@@ -542,6 +751,9 @@ const restoreSnapshot = async (tables: Record<string, unknown[]>): Promise<void>
       await db.run(sql, cols.map((col) => (r as Record<string, unknown>)[col] ?? null));
     }
   }
+  // 快照可能来自旧版本：恢复后重跑安全修复、重建星位占用表，再落盘
+  await repairLetterSafety();
+  await loadStarClaims();
   await db.saveNow();
 };
 
@@ -559,8 +771,10 @@ const seedDemoData = async () => {
   for (let i = 0; i < DEMO_LETTERS.length; i++) {
     const item = DEMO_LETTERS[i];
     const emotion = analyzeEmotionLocal(item.content);
-    const star = await matchStarInDB(emotion);
-    if (!star) continue;
+    const matched = await matchStarInDB(emotion, `demo-seed-${i + 1}`);
+    if (!matched) continue;
+    const { star } = matched;
+    claimedStarIds.add(Number(star.id));
     const storedContent = shouldEncrypt() ? encryptContent(item.content) : item.content;
     const createdAt = new Date(now - item.days * 86400000 - i * 3600000).toISOString();
     await db.run('INSERT INTO emotions (user_id, star_id, content, emotion_type, temperature, weight, time_feel, intensity, valence, arousal, dominance, is_public, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ['demo-user-' + (i + 1), star.id as number, storedContent, emotion.type, emotion.temperature, emotion.weight, emotion.timeFeel, emotion.intensity, emotion.valence, emotion.arousal, emotion.dominance, 1, createdAt]);
@@ -637,6 +851,7 @@ app.post('/api/analyze', analyzeLimiter, async (req, res) => {
 // 1. GET /api/public-stars
 app.get('/api/public-stars', async (_req, res) => {
   try {
+    await promoteArrivedLetters();
     const stars = await db.queryAll(`
       SELECT
         e.id, e.content, e.emotion_type, e.temperature, e.weight, e.time_feel, e.intensity,
@@ -644,7 +859,6 @@ app.get('/api/public-stars', async (_req, res) => {
         e.match_note, e.comfort,
         e.star_id, e.created_at,
         s.ra, s.${starCol()}, s.distance, s.magnitude, s.abs_mag, s.bv, s.spectrum,
-        s.x, s.y, s.z, s.color_r, s.color_g, s.color_b,
         COALESCE(ec.same_cnt, 0) AS echo_same,
         COALESCE(ec.understand_cnt, 0) AS echo_understand,
         COALESCE(ec.better_cnt, 0) AS echo_better,
@@ -659,29 +873,36 @@ app.get('/api/public-stars', async (_req, res) => {
           SUM(CASE WHEN echo_type = 'cheer' THEN 1 ELSE 0 END) AS cheer_cnt
         FROM echoes GROUP BY emotion_id
       ) ec ON e.id = ec.emotion_id
-      WHERE e.is_public = 1
+      WHERE e.is_public = 1 AND e.status = 'visible' AND e.risk = 0
       ORDER BY e.created_at DESC
       LIMIT 50
     `);
 
-    if (stars.length === 0) return res.json(PRESET_PUBLIC_STARS);
-    // 解密信件内容（加密存储时）
-    if (shouldEncrypt()) {
-      for (const s of stars) {
-        if (typeof s.content === 'string') s.content = decryptContent(s.content);
-      }
+    // 解密 + 可读性过滤：密钥缺失/轮换时不要把 enc:v1:... 密文当正文展示
+    const readable = [];
+    for (const s of stars) {
+      const stored = typeof s.content === 'string' ? s.content : '';
+      const plain = decryptContent(stored);
+      if (!isReadableLetter(stored, plain)) continue;
+      s.content = plain;
+      s.emotion_type = normalizeEmotionType(s.emotion_type);
+      s.resonance = resonanceOf(s);
+      readable.push(withStarVisuals(s));
     }
-    res.json(stars);
+
+    // 空星空是真实的；只有演示模式才用预置信兜底，避免用户把假信当成真人来信
+    if (readable.length === 0) return res.json(process.env.SEED_DEMO === '1' ? PRESET_PUBLIC_STARS : []);
+    res.json(readable);
   } catch (e) {
     console.error('获取公开星穹失败:', e);
-    res.json(PRESET_PUBLIC_STARS);
+    res.json(process.env.SEED_DEMO === '1' ? PRESET_PUBLIC_STARS : []);
   }
 });
 
 // 2. POST /api/stars/submit
 app.post('/api/stars/submit', submitLimiter, async (req, res) => {
   try {
-    const { content, userId, isPublic } = req.body;
+    const { content, userId, isPublic, emotionHint } = req.body;
     if (!content || !userId) return res.status(400).json({ error: '缺少 content 或 userId' });
     if (typeof content !== 'string' || content.length > 500) {
       return res.status(400).json({ error: '内容过长（最多 500 字）' });
@@ -695,12 +916,65 @@ app.post('/api/stars/submit', submitLimiter, async (req, res) => {
       return res.status(400).json({ error: check.message || '内容不符合社区规范' });
     }
 
+    // 危机内容优先识别：命中后强制仅自己可见，绝不进入公共星穹。
+    const crisis = detectCrisis(content);
+    const willPublish = isPublic === true && !crisis;
+
+    // 幂等去重：同一用户在窗口内重复提交完全相同的内容 → 明确拒绝，避免刷屏。
+    // 危机内容不做去重（用户可能需要反复写下同一句话并获得求助入口）。
+    const contentHash = contentFingerprint(content);
+    if (!crisis) {
+      const duplicateCutoff = db.isMysql
+        ? `DATE_SUB(NOW(), INTERVAL ${DUPLICATE_WINDOW_MINUTES} MINUTE)`
+        : `datetime('now', '-${DUPLICATE_WINDOW_MINUTES} minutes')`;
+      const duplicate = await db.queryOne<{ id: number }>(
+        `SELECT id FROM emotions WHERE user_id = ? AND content_hash = ? AND created_at >= ${duplicateCutoff} LIMIT 1`,
+        [userId, contentHash],
+      );
+      if (duplicate) {
+        return res.status(409).json({
+          error: '这封信刚刚已经寄出过了，去星图里看看它吧',
+          code: 'DUPLICATE_LETTER',
+        });
+      }
+    }
+
+    // 公开信件走「飞行中」：在途最多 3 封，抵达前只有作者自己可见
+    if (willPublish) {
+      const row = await db.queryOne<{ cnt: number }>(
+        "SELECT COUNT(*) as cnt FROM emotions WHERE user_id = ? AND status = 'in_flight'",
+        [userId],
+      );
+      const inFlight = row?.cnt ?? 0;
+      if (inFlight >= MAX_IN_FLIGHT) {
+        return res.status(429).json({
+          error: `你还有 ${inFlight} 封信在飞往星空的路上，等其中一封抵达后再写吧`,
+          code: 'IN_FLIGHT_LIMIT',
+          inFlight,
+          limit: MAX_IN_FLIGHT,
+        });
+      }
+    }
+
     let emotion: AIAnalysis = (await analyzeWithAI(content)) ?? (analyzeEmotionLocal(content) as AIAnalysis);
+    // 用户自选情绪标签（选择/识别二选一）：自选优先，AI 分析补齐其余维度
+    const VALID_EMOTION_TYPES = ['longing', 'regret', 'anxiety', 'loneliness', 'hope', 'relief'];
+    if (typeof emotionHint === 'string' && VALID_EMOTION_TYPES.includes(emotionHint)) {
+      emotion = { ...emotion, type: emotionHint as AIAnalysis['type'] };
+    }
     if (!emotion.reply) emotion = { ...emotion, reply: emotionReplyText(emotion.type) };
     emotion = { ...emotion, reply: ensureCareGuidance(emotion.reply || '', emotion) };
-    const crisis = detectCrisis(content);
-    const star = await matchStarInDB(emotion);
-    if (!star) return res.status(500).json({ error: '星表为空，无法匹配' });
+
+    // EADSM 锚定种子：客户端未给（或格式异常）时回退到服务端随机种子
+    const seedRaw = typeof req.body.seed === 'string' ? req.body.seed.trim() : '';
+    const seed = /^[A-Za-z0-9:_-]{8,128}$/.test(seedRaw) ? seedRaw : crypto.randomUUID();
+
+    const matched = await matchStarInDB(emotion, seed);
+    if (!matched) return res.status(500).json({ error: '星表为空，无法匹配' });
+    const { star, anchor } = matched;
+
+    // 先占位再落库：并发提交时避免两封信抢到同一颗星
+    if (!anchor.collision) claimedStarIds.add(Number(star.id));
 
     // 隐私强化：内容加密后入库（ENCRYPT_KEY 配置时；危机检测已在加密前完成）
     const storedContent = shouldEncrypt() ? encryptContent(content) : content;
@@ -709,20 +983,23 @@ app.post('/api/stars/submit', submitLimiter, async (req, res) => {
     const matchNote = (emotion as AIAnalysis).matchNote || fallbackMatchNote(emotion, star);
     const comfort = (emotion as AIAnalysis).comfort || fallbackComfort(emotion, star);
 
-    const lastId = await db.run(
-      `INSERT INTO emotions (user_id, star_id, content, emotion_type, temperature, weight, time_feel, intensity, valence, arousal, dominance, is_public, match_note, comfort)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [userId, star.id as number, storedContent, emotion.type, emotion.temperature, emotion.weight, emotion.timeFeel, emotion.intensity, emotion.valence, emotion.arousal, emotion.dominance, isPublic === false ? 0 : 1, matchNote ?? null, comfort ?? null]
-    );
-
-    // 公开信件 → 实时频道广播"新信件流星"
-    if (isPublic !== false) {
-      liveBroadcast?.({
-        type: 'shootingstar',
-        starId: star.id as number,
-        emotion: emotion.type,
-        ts: Date.now(),
-      });
+    let lastId: number;
+    try {
+      lastId = await db.run(
+        `INSERT INTO emotions
+           (user_id, star_id, content, emotion_type, temperature, weight, time_feel, intensity,
+            valence, arousal, dominance, is_public, status, risk, content_hash, seed, match_note, comfort)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          userId, star.id as number, storedContent, emotion.type, emotion.temperature, emotion.weight,
+          emotion.timeFeel, emotion.intensity, emotion.valence, emotion.arousal, emotion.dominance,
+          willPublish ? 1 : 0, willPublish ? 'in_flight' : 'visible', crisis ? 1 : 0,
+          contentHash, seed, matchNote ?? null, comfort ?? null,
+        ],
+      );
+    } catch (insertErr) {
+      if (!anchor.collision) claimedStarIds.delete(Number(star.id));
+      throw insertErr;
     }
 
     res.json({
@@ -731,7 +1008,30 @@ app.post('/api/stars/submit', submitLimiter, async (req, res) => {
       emotion,
       matchNote,
       comfort,
-      crisis: crisis ? { triggered: true, message: CRISIS_MESSAGE } : undefined,
+      // 公开信件的飞行状态：客户端据此显示「约 72 分钟抵达公共星穹」
+      flight: willPublish
+        ? { status: 'in_flight', minutes: FLIGHT_MINUTES }
+        : { status: 'private', minutes: 0 },
+      crisis: crisis
+        ? { triggered: true, message: `${CRISIS_MESSAGE}\n\n这封信已自动设为仅自己可见，不会进入公共星穹。` }
+        : undefined,
+      anchor: {
+        fingerprint: anchor.fingerprint,
+        receipt: anchor.receipt,
+        rank: anchor.rank,
+        collision: anchor.collision,
+      },
+      // 共鸣频段：只由情绪维度得出，用于匿名同频匹配，不泄露正文
+      resonance: resonanceOf({
+        emotion_type: emotion.type,
+        temperature: emotion.temperature,
+        weight: emotion.weight,
+        time_feel: emotion.timeFeel,
+        intensity: emotion.intensity,
+        valence: emotion.valence,
+        arousal: emotion.arousal,
+        dominance: emotion.dominance,
+      }),
       star: {
         id: star.id,
         ra: star.ra,
@@ -741,8 +1041,8 @@ app.post('/api/stars/submit', submitLimiter, async (req, res) => {
         abs_magnitude: star.abs_mag,
         bv: star.bv,
         spectrum: star.spectrum,
-        position: [star.x, star.y, star.z],
-        color: [star.color_r, star.color_g, star.color_b],
+        position: starPositionFrom(Number(star.ra) || 0, Number(star[db.isMysql ? 'decl' : 'dec']) || 0, Number(star.distance) || 0),
+        color: starColorFromBv(Number(star.bv)),
       },
     });
   } catch (e) {
@@ -757,14 +1057,17 @@ app.get('/api/my/stars', async (req, res) => {
     const userId = req.query.userId as string;
     if (!userId) return res.status(400).json({ error: '缺少 userId' });
 
+    await promoteArrivedLetters();
+
     const stars = await db.queryAll(`
       SELECT
         e.id, e.content, e.emotion_type, e.temperature, e.weight, e.time_feel, e.intensity,
         e.valence, e.arousal, e.dominance,
         e.match_note, e.comfort,
-        e.star_id, e.is_public, e.created_at,
+        e.star_id, e.is_public, e.status, e.risk,
+        ${flightRemainingExpr()} AS flight_remaining_sec,
+        e.created_at,
         s.ra, s.${starCol()}, s.distance, s.magnitude, s.abs_mag, s.bv, s.spectrum,
-        s.x, s.y, s.z, s.color_r, s.color_g, s.color_b,
         COALESCE(ec.same_cnt, 0) AS echo_same,
         COALESCE(ec.understand_cnt, 0) AS echo_understand,
         COALESCE(ec.better_cnt, 0) AS echo_better,
@@ -779,16 +1082,25 @@ app.get('/api/my/stars', async (req, res) => {
           SUM(CASE WHEN echo_type = 'cheer' THEN 1 ELSE 0 END) AS cheer_cnt
         FROM echoes GROUP BY emotion_id
       ) ec ON e.id = ec.emotion_id
-      WHERE e.user_id = ?
+      WHERE e.user_id = ? AND e.status <> 'archived'
       ORDER BY e.created_at DESC
     `, [userId]);
 
-    if (shouldEncrypt()) {
-      for (const s of stars) {
-        if (typeof s.content === 'string') s.content = decryptContent(s.content);
+    for (const s of stars) {
+      const stored = typeof s.content === 'string' ? s.content : '';
+      const plain = decryptContent(stored);
+      if (isReadableLetter(stored, plain)) {
+        s.content = plain;
+      } else {
+        // 不把密文或解密失败串当正文返回；保留记录本身，密钥恢复后自动可读
+        s.content = '这封信已加密保存，当前服务器未配置正确的解密密钥。';
+        s.locked = true;
       }
+      s.emotion_type = normalizeEmotionType(s.emotion_type);
+      s.resonance = resonanceOf(s);
+      s.risk = Number(s.risk) || 0;
     }
-    res.json(stars);
+    res.json(stars.map(withStarVisuals));
   } catch (e) {
     console.error('获取我的星图失败:', e);
     res.status(500).json({ error: '服务器内部错误' });
@@ -989,7 +1301,21 @@ app.post('/api/reports', reportLimiter, async (req, res) => {
     if (existing) return res.status(409).json({ error: '已举报过该星穹' });
 
     await db.run('INSERT INTO reports (emotion_id, user_id, reason) VALUES (?, ?, ?)', [emotionId, userId, r]);
-    res.status(201).json({ ok: true });
+
+    // 举报阈值折叠：3 个不同用户举报后自动从公共星穹下架（管理员可再恢复）
+    // 阈值型自动折叠比"只记录不处理"更接近闭环；小社区里也能挡住明显的攻击/广告。
+    const cnt = await db.queryOne<{ cnt: number }>(
+      'SELECT COUNT(DISTINCT user_id) as cnt FROM reports WHERE emotion_id = ?',
+      [emotionId],
+    );
+    const reportCount = Number(cnt?.cnt || 0);
+    let folded = false;
+    if (reportCount >= 3) {
+      await db.run("UPDATE emotions SET status = 'hidden' WHERE id = ?", [emotionId]);
+      folded = true;
+      console.log(`[moderation] 信件 ${emotionId} 收到 ${reportCount} 个独立举报，已自动折叠`);
+    }
+    res.status(201).json({ ok: true, reports: reportCount, folded });
   } catch (e) {
     console.error('举报失败:', e);
     res.status(500).json({ error: '服务器内部错误' });
@@ -1006,13 +1332,16 @@ const telemetryLimiter = rateLimit({
 });
 app.post('/api/telemetry', telemetryLimiter, async (req, res) => {
   try {
-    const evt = normalizeTelemetry(req.body);
-    if (!evt) return res.status(400).json({ error: '无效的埋点事件' });
-    await db.run(
-      `INSERT INTO telemetry (event, uid_hash, meta, created_at) VALUES (?, ?, ?, ?)`,
-      [evt.event, evt.uidHash, JSON.stringify(evt.meta), new Date(evt.ts).toISOString()],
-    );
-    res.status(201).json({ ok: true });
+    const events = normalizeTelemetryBatch(req.body);
+    if (events.length === 0) return res.status(400).json({ error: '无效的埋点事件' });
+    for (const evt of events) {
+      await db.run(
+        `INSERT INTO telemetry (event, uid_hash, meta, created_at) VALUES (?, ?, ?, ?)`,
+        [evt.event, evt.uidHash, JSON.stringify(evt.meta), new Date(evt.ts).toISOString()],
+      );
+    }
+    const rejected = (Array.isArray(req.body) ? req.body.length : 1) - events.length;
+    res.status(201).json({ ok: true, accepted: events.length, rejected });
   } catch (e) {
     console.error('埋点入库失败:', e);
     res.status(500).json({ error: '服务器内部错误' });
@@ -1059,10 +1388,18 @@ app.get('/api/analytics/summary', adminGuard, async (req, res) => {
     const reports = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM reports');
     const users = await db.queryOne<{ cnt: number }>('SELECT COUNT(DISTINCT user_id) as cnt FROM emotions');
 
-    // 情绪分布（只统计 type，不涉及内容）
-    const emotionDist = await db.queryAll<{ emotion_type: string; cnt: number }>(
-      'SELECT emotion_type, COUNT(*) as cnt FROM emotions GROUP BY emotion_type ORDER BY cnt DESC',
+    // 情绪分布（只统计 type，不涉及内容；旧标签先归一化再合并）
+    const rawDist = await db.queryAll<{ emotion_type: string; cnt: number }>(
+      'SELECT emotion_type, COUNT(*) as cnt FROM emotions GROUP BY emotion_type',
     );
+    const distMap = new Map<string, number>();
+    for (const row of rawDist) {
+      const type = normalizeEmotionType(row.emotion_type);
+      distMap.set(type, (distMap.get(type) || 0) + Number(row.cnt));
+    }
+    const emotionDist = [...distMap.entries()]
+      .map(([emotion_type, cnt]) => ({ emotion_type, cnt }))
+      .sort((a, b) => b.cnt - a.cnt);
 
     // 埋点元数据聚合：功能使用排行（meta.starName/constellationId 等）
     const metaRows = await db.queryAll<{ meta: string }>('SELECT meta FROM telemetry WHERE meta != ? LIMIT 5000', ['{}']);
@@ -1128,6 +1465,53 @@ app.get('/api/analytics/summary', adminGuard, async (req, res) => {
   } catch (e) {
     console.error('统计失败:', e);
     res.status(500).json({ error: '统计失败' });
+  }
+});
+
+// 4.7 管理端：举报队列 + 折叠/恢复（举报闭环的人工复核入口）
+app.get('/api/admin/reports', adminGuard, async (_req, res) => {
+  try {
+    const rows = await db.queryAll<{
+      emotion_id: number;
+      status: string;
+      emotion_type: string;
+      content: string;
+      reports: number;
+      last_report_at: string;
+      reasons: string;
+    }>(
+      `SELECT e.id AS emotion_id, e.status, e.emotion_type, e.content,
+              COUNT(DISTINCT r.user_id) AS reports,
+              MAX(r.created_at) AS last_report_at,
+              GROUP_CONCAT(DISTINCT r.reason) AS reasons
+         FROM reports r
+         JOIN emotions e ON e.id = r.emotion_id
+        GROUP BY e.id, e.status, e.emotion_type, e.content
+        ORDER BY last_report_at DESC
+        LIMIT 200`,
+    );
+    res.json(rows.map((row) => ({ ...row, content: decryptContent(row.content) })));
+  } catch (e) {
+    console.error('举报队列查询失败:', e);
+    res.status(500).json({ error: '举报队列查询失败' });
+  }
+});
+
+app.post('/api/admin/emotions/:id/status', adminGuard, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const status = String(req.body?.status || '');
+    if (!Number.isInteger(id) || id <= 0 || !['visible', 'hidden', 'archived'].includes(status)) {
+      return res.status(400).json({ error: '参数无效：status 只能是 visible / hidden / archived' });
+    }
+    const target = await db.queryOne('SELECT id FROM emotions WHERE id = ?', [id]);
+    if (!target) return res.status(404).json({ error: '信件不存在' });
+    await db.run('UPDATE emotions SET status = ? WHERE id = ?', [status, id]);
+    console.log(`[moderation] 管理员将信件 ${id} 状态改为 ${status}`);
+    res.json({ ok: true, id, status });
+  } catch (e) {
+    console.error('修改信件状态失败:', e);
+    res.status(500).json({ error: '修改信件状态失败' });
   }
 });
 
@@ -1404,11 +1788,11 @@ initDB().then(async () => {
     console.log('   POST /api/echoes');
     console.log('   GET  /api/health');
     console.log('   WS   /ws?token=*** (投影控制中继)');
-    const aiState = AI_STATUS.glm
-      ? 'GLM 已启用（智谱）'
-      : AI_STATUS.deepseek
-        ? 'DeepSeek 已启用'
-        : '未配置（使用本地规则引擎）';
+    const aiState = !AI_STATUS.enabled
+      ? '已关闭（本地规则引擎，信件不出服务器）'
+      : AI_STATUS.glm
+        ? 'GLM 已启用（智谱）'
+        : 'DeepSeek 已启用';
     console.log(`   🤖 AI 情绪分析：${aiState}`);
     console.log('   ' + (shouldEncrypt() ? '🔐 信件内容：AES-256-GCM 加密存储' : '⚠️ 信件内容：明文存储（生产请配置 ENCRYPT_KEY）'));
     console.log('   ' + (process.env.ADMIN_TOKEN ? '📊 统计看板：/api/analytics/summary（ADMIN_TOKEN 保护）' : '📊 统计看板：未启用（配置 ADMIN_TOKEN 后可用）'));

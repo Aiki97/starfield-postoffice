@@ -57,13 +57,12 @@ const main = async () => {
     const batch = 2000;
     for (let i = 0; i < srcStars.length; i += batch) {
       const slice = srcStars.slice(i, i + batch);
-      const placeholders = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(',');
+      const placeholders = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?)').join(',');
       const flat = slice.flatMap((s) => [
         s.id, s.ra, s.dec, s.distance, s.magnitude, s.abs_mag, s.bv, s.spectrum,
-        s.x, s.y, s.z, s.color_r, s.color_g, s.color_b,
       ]);
       await conn.query(
-        `INSERT IGNORE INTO star_index (id, ra, decl, distance, magnitude, abs_mag, bv, spectrum, x, y, z, color_r, color_g, color_b)
+        `INSERT IGNORE INTO star_index (id, ra, decl, distance, magnitude, abs_mag, bv, spectrum)
          VALUES ${placeholders}`,
         flat,
       );

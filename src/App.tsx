@@ -4,7 +4,6 @@ import { OrbitControls, PerspectiveCamera } from '@react-three/drei';
 import { Starfield } from './components/Starfield';
 import { MyStarGlows } from './components/MyStarGlows';
 import { Phq9Card } from './components/Phq9Card';
-import { MoodNote } from './components/MoodNote';
 import { GalaxySpiral } from './components/GalaxySpiral';
 import { PublicStarGlows } from './components/PublicStarGlows';
 import { ShootingStarFX } from './components/ShootingStarFX';
@@ -12,18 +11,24 @@ import { HandZoom } from './components/HandZoom';
 import { TouchGestures } from './components/TouchGestures';
 import { LetterModal } from './components/LetterModal';
 import { StarPanel } from './components/StarPanel';
+import { StarmapPanel } from './components/StarmapPanel';
+import { PublicLettersPanel } from './components/PublicLettersPanel';
+import { MobileTabBar, type MobileTab } from './components/MobileTabBar';
+import { MobileMePanel, type MeMenuItem } from './components/MobileMePanel';
 import { ConstellationLines } from './components/ConstellationLines';
-import { CONSTELLATIONS, STAR_MANSIONS, type Constellation3D } from './data/constellations';
+import { CONSTELLATIONS, STAR_MANSIONS } from './data/constellations';
 import { StarEncyclopedia } from './components/StarEncyclopedia';
-import { useStarStore, ECHO_LABELS, type EmotionVector, type StarLetter, type PublicStar } from './store/starStore';
+import { useStarStore, type EmotionVector, type StarLetter, type PublicStar } from './store/starStore';
 import type { EchoType } from './store/starStore';
+import { emotionLabel } from './components/EmotionTag';
 import { parseHYG, type StarData } from './utils/parseHYG';
 import { generateStarCatalog } from './utils/starCatalogGenerator';
 import { loadStarsBinary, loadStarsCSV } from './utils/starLoader';
 import { getPublicStars, getMyStars, sendEcho as sendEchoAPI } from './utils/api';
 import { liveSubscribe } from './utils/live';
-import { speak, isSpeechSynthesisSupported } from './utils/speech';
 import { track } from './utils/telemetry';
+import { useIsMobile } from './hooks/useMediaQuery';
+import { latestForStar } from './utils/starGlow';
 import * as THREE from 'three';
 import s from './App.module.css';
 
@@ -40,13 +45,8 @@ const ConstellationTrack = ({ id }: { id: string | null }) => {
   return null;
 };
 
-const EMOTION_LABELS: Record<string, string> = {
-  longing: '思念', regret: '遗憾', relief: '释然',
-  anxiety: '焦虑', loneliness: '孤独', hope: '希望',
-};
-const TEMP_LABELS: Record<string, string> = {
-  warm: '温暖', neutral: '平和', cold: '清冷',
-};
+/** PC / 手机布局断点（与 App.module.css 保持一致） */
+const MOBILE_BP = '(max-width: 820px)';
 
 function App() {
   const setStars = useStarStore((state) => state.setStars);
@@ -77,15 +77,11 @@ function App() {
   const setConstellationFocus = useStarStore((state) => state.setConstellationFocus);
   const kidMode = useStarStore((state) => state.kidMode);
   const setKidMode = useStarStore((state) => state.setKidMode);
-  const domainName = useStarStore((state) => state.domainName);
-  const setDomainName = useStarStore((state) => state.setDomainName);
   const largeFont = useStarStore((state) => state.largeFont);
   const setLargeFont = useStarStore((state) => state.setLargeFont);
   const showConstellations = useStarStore((state) => state.showConstellations);
   const setShowConstellations = useStarStore((state) => state.setShowConstellations);
   const [encyclopediaOpen, setEncyclopediaOpen] = useState(false);
-  const [domainEditing, setDomainEditing] = useState(false);
-  const [domainInput, setDomainInput] = useState('');
   // 首屏收敛：更多功能菜单（一次只暴露写信主行动）
   const [menuOpen, setMenuOpen] = useState(false);
   const [phq9Open, setPhq9Open] = useState(false);
@@ -93,18 +89,24 @@ function App() {
   const [introVisible, setIntroVisible] = useState(false);
   // 今日星穹来信：用户主动关闭后本会话不再打扰
   const [dailyDismissed, setDailyDismissed] = useState(false);
+  // 公开星穹画廊：完整浏览所有匿名公开来信
+  const [publicOpen, setPublicOpen] = useState(false);
   // 实时在线人数（/ws/live presence）
   const [online, setOnline] = useState(0);
+
+  // 双端分流：视觉由 CSS 负责，行为（标签栏 / 全屏页）由此驱动
+  const isMobile = useIsMobile();
+  const [activeTab, setActiveTab] = useState<MobileTab>('sky');
 
   // 加载星表（P0: 渐进式加载 - 二进制优先，亮星先行，增量写入 store）
   useEffect(() => {
     setLoading(true);
-    
+
     // P0 性能修复：节流批量写入 store，避免每批都触发 Starfield 完整几何体重建
     // 83k 星分 17 批 → 节流后合并为 ~3-4 次 store 更新
     let pendingStars: StarData[] = [];
     let throttleTimer: ReturnType<typeof setTimeout> | null = null;
-    
+
     const flushStars = () => {
       if (pendingStars.length === 0) return;
       const currentStars = useStarStore.getState().stars;
@@ -117,14 +119,14 @@ function App() {
       pendingStars = [];
       throttleTimer = null;
     };
-    
+
     const onStarsReady = (newStars: StarData[]) => {
       pendingStars.push(...newStars);
       if (!throttleTimer) {
         throttleTimer = setTimeout(flushStars, 400); // 400ms 节流
       }
     };
-    
+
     // 进度回调
     const onProgress = (p: { phase: string; loaded: number; total: number; percent: number }) => {
       if (p.phase === 'bright') {
@@ -133,7 +135,7 @@ function App() {
         setLoading(false); // 亮星加载完就解除 loading，暗星后台继续
       }
     };
-    
+
     // 优先尝试二进制加载
     loadStarsBinary(onProgress, onStarsReady)
       .then((data) => {
@@ -153,7 +155,7 @@ function App() {
             setLoading(false);
           });
       });
-    
+
     return () => {
       if (throttleTimer) clearTimeout(throttleTimer);
     };
@@ -265,14 +267,23 @@ function App() {
       });
   }, [mergeLetters]);
 
+  // PC 端默认展开星图面板（设计提案 PC-01 的默认态；手机端不使用）
+  useEffect(() => {
+    if (!window.matchMedia(MOBILE_BP).matches && !isSidebarOpen) {
+      setIsSidebarOpen(true);
+    }
+    // 仅在挂载时执行一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // 查找选中星星对应的信件（自己的）
   const selectedLetter = selectedStar
-    ? letters.find((l) => l.starId === selectedStar.id)
+    ? latestForStar(letters, selectedStar.id)
     : null;
 
   // 查找选中星星对应的他人公开信件（"他人星穹"功能，修复：原数据加载但从未展示）
   const publicStar = selectedStar
-    ? publicStars.find((p) => p.starId === selectedStar.id) ?? null
+    ? latestForStar(publicStars, selectedStar.id)
     : null;
 
   // 回声处理：本地去重 + 乐观更新 + 失败回滚（修复：误传 starId 与无限重复发送）
@@ -306,17 +317,6 @@ function App() {
     [selectedStar, selectedLetter, publicStar, addEcho, removeEcho, hasEchoSent, markEchoSent, sendPublicEcho, removePublicEcho],
   );
 
-
-
-  // 点击侧栏信件 → 飞向对应星星
-  const flyToLetterStar = (starId: number) => {
-    const star = stars.find((s) => s.id === starId);
-    if (star) {
-      setSelectedStar(star);
-      setCameraTarget(star.position);
-    }
-  };
-
   // 飞向最近写的星星（"找找我那颗星"）
   const flyToLastStar = () => {
     if (letters.length === 0) return;
@@ -328,6 +328,81 @@ function App() {
       setCameraTargetEmotion(lastLetter.emotion.type);
     }
   };
+
+  // ── 导航行为 ──
+  const goSky = () => {
+    setPublicOpen(false);
+    setSelectedStar(null);
+    setDailyDismissed(true);
+    if (isMobile) setActiveTab('sky');
+    else setIsSidebarOpen(true);
+  };
+  const goPublic = () => {
+    setPublicOpen(true);
+    setSelectedStar(null);
+    setIsSidebarOpen(false);
+    setDailyDismissed(true); // 画廊接管公开来信展示
+    if (isMobile) setActiveTab('sky');
+  };
+  const goProjection = () => {
+    window.location.href = 'projection.html';
+  };
+
+  // ── 更多功能菜单（桌面弹窗 / 手机"我的"页 共用同一份配置）──
+  const meItems: MeMenuItem[] = [
+    {
+      icon: '☁',
+      label: '我的星图',
+      value: `${letters.length} 颗`,
+      onClick: () => (isMobile ? setActiveTab('starmap') : setIsSidebarOpen(true)),
+    },
+    {
+      icon: '✧',
+      label: '公开星穹',
+      value: `${publicStars.length} 封`,
+      onClick: goPublic,
+    },
+    { icon: '📚', label: '星图百科', onClick: () => setEncyclopediaOpen(true) },
+    { icon: '⚖', label: '心情自评', onClick: () => setPhq9Open(true) },
+    {
+      icon: '⭐',
+      label: '找找我那颗星',
+      onClick: flyToLastStar,
+    },
+    {
+      icon: '✦',
+      label: '星座连线',
+      value: showConstellations ? '已开启' : '已关闭',
+      active: showConstellations,
+      onClick: () => {
+        setShowConstellations(!showConstellations);
+        track(!showConstellations ? 'constellations_on' : 'constellations_off');
+      },
+    },
+    {
+      icon: '字',
+      label: '大字体模式',
+      value: largeFont ? '已开启' : '已关闭',
+      active: largeFont,
+      onClick: () => setLargeFont(!largeFont),
+    },
+    {
+      icon: kidMode ? '🌱' : '🌙',
+      label: '儿童科普模式',
+      value: kidMode ? '已开启' : '已关闭',
+      active: kidMode,
+      onClick: () => {
+        setKidMode(!kidMode);
+        track(!kidMode ? 'kid_mode_on' : 'kid_mode_off');
+      },
+    },
+    { icon: '🖥', label: '投影模式', onClick: goProjection },
+  ];
+
+  const echoTotal = letters.reduce(
+    (sum, l) => sum + Object.values(l.echoes).reduce((a, b) => a + b, 0),
+    0,
+  );
 
   return (
     <div className={s.app}>
@@ -341,7 +416,7 @@ function App() {
         </div>
       )}
 
-      {/* 3D 画布 */}
+      {/* 3D 画布：L0 旋转银河 → L1 真实星海 → L2 交互层 */}
       <Canvas style={{ background: '#000000' }}>
         <PerspectiveCamera makeDefault position={[0, 500, 1500]} fov={60} near={1} far={10000} />
         <CameraFlyToStar />
@@ -361,12 +436,20 @@ function App() {
         />
       </Canvas>
 
-      {/* 顶部导航（首屏收敛：只留 logo 与"更多"菜单，主行动交给写信按钮） */}
+      {/* 顶部导航（弱导航：让位于星空） */}
       <div className={s.topbar}>
         <div className={s.logo}>
-          <span className={s.logoDot} />
-          星穹邮局
+          <span className={s.cn}><i>✦</i>星穹邮局</span>
+          <span className={s.en}>STARFIELD POST</span>
         </div>
+        <nav className={s.nav}>
+          <button className={`${s.navItem} ${!publicOpen ? s.on : ''}`} onClick={goSky}>
+            <span className={s.ndot} />
+            星穹
+          </button>
+          <button className={`${s.navItem} ${publicOpen ? s.on : ''}`} onClick={goPublic}>公开星穹</button>
+          <button className={s.navItem} onClick={goProjection}>投影模式</button>
+        </nav>
         <div className={s.topActions}>
           {menuOpen && <div className={s.menuBackdrop} onClick={() => setMenuOpen(false)} />}
           <button
@@ -378,65 +461,16 @@ function App() {
           </button>
           {menuOpen && (
             <div className={s.menuPop}>
-              {letters.length > 0 && (
+              {meItems.map((item) => (
                 <button
-                  className={s.menuItem}
-                  onClick={() => { setMenuOpen(false); flyToLastStar(); }}
-                  title="飞向我最近写的星星"
+                  key={item.label}
+                  className={`${s.menuItem} ${item.active ? s.on : ''}`}
+                  onClick={() => { setMenuOpen(false); item.onClick(); }}
                 >
-                  <span className={s.menuIcon}>⭐</span> 找找我那颗星
+                  <span className={s.menuIcon}>{item.icon}</span>
+                  {item.label}
                 </button>
-              )}
-              <button
-                className={s.menuItem}
-                style={largeFont ? { color: '#ffb078' } : undefined}
-                onClick={() => { setMenuOpen(false); setLargeFont(!largeFont); }}
-              >
-                <span className={s.menuIcon}>字</span>
-                {largeFont ? '关闭大字体模式' : '开启大字体模式'}
-              </button>
-              <button
-                className={s.menuItem}
-                style={kidMode ? { color: '#8affc0' } : undefined}
-                onClick={() => {
-                  setMenuOpen(false);
-                  setKidMode(!kidMode);
-                  track(!kidMode ? 'kid_mode_on' : 'kid_mode_off');
-                }}
-              >
-                <span className={s.menuIcon}>{kidMode ? '🌱' : '🌙'}</span>
-                {kidMode ? '关闭儿童科普模式' : '儿童科普模式'}
-              </button>
-              <button
-                className={s.menuItem}
-                style={showConstellations ? { color: '#9cc8ff' } : undefined}
-                onClick={() => {
-                  setMenuOpen(false);
-                  setShowConstellations(!showConstellations);
-                  track(!showConstellations ? 'constellations_on' : 'constellations_off');
-                }}
-              >
-                <span className={s.menuIcon}>✦</span>
-                {showConstellations ? '关闭星座连线' : '星座连线'}
-              </button>
-              <button
-                className={s.menuItem}
-                onClick={() => { setMenuOpen(false); setEncyclopediaOpen(true); }}
-              >
-                <span className={s.menuIcon}>📚</span> 星图百科
-              </button>
-              <button
-                className={s.menuItem}
-                onClick={() => { setMenuOpen(false); setPhq9Open(true); }}
-              >
-                <span className={s.menuIcon}>⚖</span> 心情自评
-              </button>
-              <button
-                className={s.menuItem}
-                onClick={() => { setMenuOpen(false); setIsSidebarOpen(true); }}
-              >
-                <span className={s.menuIcon}>☁</span> 我的星图
-              </button>
+              ))}
             </div>
           )}
         </div>
@@ -449,27 +483,32 @@ function App() {
         </div>
       )}
 
-      {/* 写信按钮 */}
+      {/* 主行动按钮（PC；手机端由标签栏中央键承担） */}
       {!loading && (
         <button className={s.writeBtn} onClick={() => setIsLetterOpen(true)}>
-          ✨ 把不敢说出口的话，交给星星
+          ✉ 写一封信
         </button>
       )}
 
-      {/* 今日星穹来信：首屏 3 封最近的匿名来信（让宇宙不空 + 被看见的入口） */}
-      {!loading && stars.length > 0 && !kidMode && publicStars.length > 0 && !dailyDismissed && !isSidebarOpen && !selectedStar && (
-        <DailyLettersCard onClose={() => setDailyDismissed(true)} />
+      {/* 今日星穹来信：首屏 3 封最近的匿名来信（公开星穹入口） */}
+      {!loading && stars.length > 0 && !kidMode && publicStars.length > 0 && !dailyDismissed && !isSidebarOpen && !selectedStar && !publicOpen && (
+        <DailyLettersCard
+          onClose={() => setDailyDismissed(true)}
+          onOpenPublic={() => { setDailyDismissed(true); setPublicOpen(true); }}
+        />
       )}
 
-      {/* 左下角信息 */}
+      {/* 公开星穹：完整画廊（匿名公开来信） */}
+      {publicOpen && <PublicLettersPanel onClose={() => setPublicOpen(false)} />}
+
+      {/* 左下信息：我的星辰 · 回声 · 在线 */}
       {!loading && stars.length > 0 && (
-        <div className={s.starInfo}>
-          {stars.length.toLocaleString()} 颗真实恒星 · 滑动旋转 · 双指缩放
+        <div className={s.appStats}>
+          <span className={s.stat}>
+            我的星辰 <b>{letters.length}</b> 颗 · 收到回声 <b>{echoTotal}</b> 条
+          </span>
+          {online > 1 && <span className={s.live}>✨ {online} 人此刻在这片星空下</span>}
         </div>
-      )}
-      {/* 实时在线（隐含"有人也在这片星空下"） */}
-      {online > 1 && !loading && (
-        <div className={s.liveBadge}>✨ {online} 人此刻在这片星空下</div>
       )}
       {starFocusMode && focusStarId !== null && (
         <div className={s.focusBanner}>
@@ -486,8 +525,9 @@ function App() {
         </div>
       )}
 
-      {/* 选中星星信息面板（自己的信件 + 他人星穹） */}
-      {selectedStar && !isSidebarOpen && (selectedLetter || publicStar) && (
+      {/* 选中星星信息面板（自己的信件 + 他人星穹）
+          v2 布局：左详情 / 右星图互不遮挡，允许同时显示（旧版为左侧全高抽屉才需互斥） */}
+      {selectedStar && (selectedLetter || publicStar) && (
         <StarPanel
           star={selectedStar}
           letter={selectedLetter ?? null}
@@ -497,136 +537,15 @@ function App() {
         />
       )}
 
-      {/* 侧栏：我的星图 */}
-      {isSidebarOpen && (
-        <div className={s.sidebar}>
-          <div className={s.sidebarHeader}>
-            {domainEditing ? (
-              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flex: 1 }}>
-                <input
-                  value={domainInput}
-                  onChange={(e) => setDomainInput(e.target.value)}
-                  maxLength={16}
-                  autoFocus
-                  placeholder="星域名称"
-                  style={{
-                    flex: 1,
-                    background: 'rgba(20,30,50,0.6)',
-                    border: '1px solid rgba(100,140,200,0.3)',
-                    borderRadius: 8,
-                    padding: '4px 8px',
-                    color: '#d8e4f4',
-                    fontSize: 13,
-                    outline: 'none',
-                  }}
-                />
-                <button
-                  onClick={() => {
-                    if (domainInput.trim()) setDomainName(domainInput.trim());
-                    setDomainEditing(false);
-                  }}
-                  style={{
-                    border: '1px solid rgba(255,215,154,0.4)',
-                    background: 'rgba(255,215,154,0.15)',
-                    color: '#ffd79a',
-                    borderRadius: 8,
-                    padding: '4px 10px',
-                    fontSize: 12,
-                    cursor: 'pointer',
-                  }}
-                >
-                  保存
-                </button>
-              </div>
-            ) : (
-              <span
-                className={s.sidebarTitle}
-                style={{ cursor: 'pointer' }}
-                onClick={() => {
-                  setDomainInput(domainName);
-                  setDomainEditing(true);
-                }}
-                title="点击重命名你的星域"
-              >
-                {domainName}
-              </span>
-            )}
-            <button
-              className={s.sidebarClose}
-              onClick={() => setIsSidebarOpen(false)}
-            >
-              ✕
-            </button>
-          </div>
-          {/* 情绪小记：低落信号时给一句温柔的回应（无信号不出现） */}
-          <MoodNote />
-          <div className={s.sidebarList}>
-            {letters.length === 0 ? (
-              <div className={s.sidebarEmpty}>
-                还没有星星属于你<br />写一封信，让宇宙为你选一颗
-              </div>
-            ) : (
-              letters.map((letter) => (
-                <div
-                  key={letter.starId}
-                  className={s.letterCard}
-                  onClick={() => flyToLetterStar(letter.starId)}
-                >
-                  <div className={s.letterCardStar}>
-                    HYG-{letter.starId} · {EMOTION_LABELS[letter.emotion.type]}
-                    {letter.emotion.type} · {TEMP_LABELS[letter.emotion.temperature]}
-                    {letter.capsuleOpenAt && (
-                      <span style={{ color: '#c8a0ff', marginLeft: 6 }}>
-                        {Date.now() < letter.capsuleOpenAt ? '⏳ 时间胶囊' : '📬 已解封'}
-                      </span>
-                    )}
-                  </div>
-                  {letter.capsuleOpenAt && Date.now() < letter.capsuleOpenAt ? (
-                    <div className={s.letterCardContent} style={{ color: '#5a7090', fontStyle: 'italic' }}>
-                      🔒 这封信寄给未来的自己，封印中 ·{' '}
-                      {Math.max(0, Math.ceil((letter.capsuleOpenAt - Date.now()) / 86400000))} 天后开启
-                    </div>
-                  ) : (
-                    <div className={s.letterCardContent}>{letter.content}</div>
-                  )}
-                  <div className={s.letterCardFooter}>
-                    {isSpeechSynthesisSupported() && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          speak(letter.content);
-                        }}
-                        title="朗读这封信"
-                        style={{
-                          border: 'none',
-                          background: 'transparent',
-                          color: '#5a7090',
-                          fontSize: 13,
-                          cursor: 'pointer',
-                          padding: 0,
-                        }}
-                      >
-                        🔊
-                      </button>
-                    )}
-                    <span>
-                      {new Date(letter.createdAt).toLocaleDateString('zh-CN')}
-                    </span>
-                    <div className={s.letterCardEchoes}>
-                      {(Object.keys(ECHO_LABELS) as EchoType[]).map((key) =>
-                        letter.echoes[key] > 0 ? (
-                          <span key={key} className={s.echoTag}>
-                            {ECHO_LABELS[key]} {letter.echoes[key]}
-                          </span>
-                        ) : null,
-                      )}
-                    </div>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
+      {/* 我的星图：PC 右侧玻璃态悬浮面板 / 手机星图 Tab 全屏页 */}
+      {!isMobile && isSidebarOpen && <StarmapPanel />}
+      {isMobile && activeTab === 'starmap' && (
+        <StarmapPanel variant="page" onClose={() => setActiveTab('sky')} />
+      )}
+
+      {/* 手机端「我的」页 */}
+      {isMobile && activeTab === 'me' && (
+        <MobileMePanel items={meItems} onClose={() => setActiveTab('sky')} />
       )}
 
       {/* 星座信息面板：点击星座连线后展示档案 + 中国星宿 */}
@@ -649,34 +568,45 @@ function App() {
       <LetterModal />
       <HandZoom />
       <TouchGestures />
+
+      {/* 手机端底部标签栏 */}
+      {isMobile && (
+        <MobileTabBar
+          active={activeTab}
+          onChange={setActiveTab}
+          onWrite={() => setIsLetterOpen(true)}
+        />
+      )}
     </div>
   );
 }
 
 /** 今日星穹来信：首屏展示最近的几封匿名来信，点击飞向那颗星 */
-const DailyLettersCard = ({ onClose }: { onClose: () => void }) => {
+const DailyLettersCard = ({ onClose, onOpenPublic }: { onClose: () => void; onOpenPublic: () => void }) => {
   const publicStars = useStarStore((s) => s.publicStars);
   const stars = useStarStore((s) => s.stars);
   const setSelectedStar = useStarStore((s) => s.setSelectedStar);
   const setCameraTarget = useStarStore((s) => s.setCameraTarget);
+  const setIsSidebarOpen = useStarStore((s) => s.setIsSidebarOpen);
   const pick = [...publicStars].sort((a, b) => b.createdAt - a.createdAt).slice(0, 3);
   const fly = (p: PublicStar) => {
     const star = stars.find((x) => x.id === p.starId);
     if (!star) return;
+    setIsSidebarOpen(false);
     setSelectedStar(star);
     setCameraTarget(star.position);
   };
   return (
     <div className={s.dailyCard}>
       <div className={s.dailyHeader}>
-        <span className={s.dailyTitle}>今日星穹来信</span>
+        <span className={s.dailyTitle}>今日星穹来信 · 来自陌生星穹</span>
         <button className={s.dailyClose} onClick={onClose} title="关闭">✕</button>
       </div>
       {pick.map((p) => {
         const total = Object.values(p.echoes).reduce((a, b) => a + b, 0);
         return (
           <button key={String(p.id)} className={s.dailyItem} onClick={() => fly(p)}>
-            <span className={s.dailyEmo}>{EMOTION_LABELS[p.emotion.type] || '心声'}</span>
+            <span className={s.dailyEmo}>{emotionLabel(p.emotion.type)}</span>
             <span className={s.dailyText}>
               “{p.content.slice(0, 22)}{p.content.length > 22 ? '…' : ''}”
             </span>
@@ -684,6 +614,9 @@ const DailyLettersCard = ({ onClose }: { onClose: () => void }) => {
           </button>
         );
       })}
+      <button className={s.dailyMore} onClick={onOpenPublic}>
+        查看全部公开来信 <span aria-hidden>→</span>
+      </button>
     </div>
   );
 };
@@ -693,16 +626,17 @@ const ConstellationPanel = ({ id, onClose }: { id: string; onClose: () => void }
   const cons = CONSTELLATIONS.find((x) => x.id === id);
   if (!cons) return null;
   return (
-    <div className={s.starPanel} style={{ bottom: 120, right: 24, width: 340, maxHeight: '70vh', overflowY: 'auto' }}>
+    <div className={s.starPanel} style={{ bottom: 96, right: 24, width: 340, maxHeight: '70vh', overflowY: 'auto', top: 'auto', transform: 'none' }}>
       <button className={s.starPanelClose} onClick={onClose}>✕</button>
-      <div className={s.starPanelId}>星座档案 · {cons.nameEn}</div>
-      <div className={s.starPanelName}>
+      <div className={s.spCatalog}>星座档案 · {cons.nameEn}</div>
+      <div className={s.spName} style={{ marginLeft: 0, marginTop: 6 }}>
         {cons.nameZh}
-        <span style={{ fontSize: 12, color: '#5a7090', marginLeft: 8 }}>
+        <span style={{ fontSize: 12, color: 'var(--text-3)', marginLeft: 8, fontFamily: 'var(--mono)' }}>
           {cons.id} · 面积排名第 {cons.rank}
         </span>
       </div>
-      <div style={{ fontSize: 13, lineHeight: 1.8, color: '#a0b8d8', marginBottom: 12 }}>
+      <div className={s.spDivider} />
+      <div style={{ fontSize: 13, lineHeight: 1.9, color: 'var(--text-2)', marginBottom: 12 }}>
         {cons.mythology}
       </div>
 
@@ -711,10 +645,10 @@ const ConstellationPanel = ({ id, onClose }: { id: string; onClose: () => void }
         const related = STAR_MANSIONS.filter((m) => m.description.includes(cons.nameZh.slice(0, 2)) || cons.nameZh.includes(m.name));
         if (related.length === 0) return null;
         return (
-          <div style={{ borderTop: '1px solid rgba(100,140,200,0.12)', paddingTop: 12 }}>
-            <div style={{ fontSize: 12, color: '#4a6080', marginBottom: 8 }}>🏮 中国星宿（二十八宿）</div>
+          <div style={{ borderTop: '1px solid var(--line)', paddingTop: 12 }}>
+            <div style={{ fontSize: 12, color: 'var(--text-3)', marginBottom: 8 }}>🏮 中国星宿（二十八宿）</div>
             {related.map((m) => (
-              <div key={m.name} style={{ fontSize: 12, lineHeight: 1.7, color: '#c0b090', marginBottom: 6 }}>
+              <div key={m.name} style={{ fontSize: 12, lineHeight: 1.7, color: 'var(--text-2)', marginBottom: 6 }}>
                 <b style={{ color: '#ffb080' }}>{m.direction} · {m.name}宿（{m.meaning}）</b>
                 <br />
                 {m.description}
@@ -934,7 +868,7 @@ const CameraFlyToStar = () => {
 
       currentDistance.current = dist;
 
-      // ==== 捏合缩放（2026-08：平滑系数 2.5→3.5 更快跟手） ====
+      // ==== 捏合缩放（2026-08：平滑系数 2.5→3.5 更快跟手）====
       const targetDist = 4500 - handZoomLevel * 4400;
       const zoomSmooth = 1 - Math.exp(-delta * 3.5);
       currentDistance.current += (targetDist - currentDistance.current) * zoomSmooth;

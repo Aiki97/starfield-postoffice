@@ -21,6 +21,33 @@ export type EmotionType = 'longing' | 'regret' | 'relief' | 'anxiety' | 'lonelin
 export type Temperature = 'warm' | 'neutral' | 'cold';
 export type TimeFeel = 'past' | 'present' | 'future';
 
+/** 现行六类情绪；历史库里的旧标签统一归一化到这里 */
+export const EMOTION_TYPES: readonly EmotionType[] = ['longing', 'regret', 'relief', 'anxiety', 'loneliness', 'hope'];
+
+/**
+ * 历史数据兼容：早期版本曾写入 guilt/gratitude 等标签。
+ * 读库时统一映射，避免前端标签表缺项或统计口径分裂。
+ */
+export const normalizeEmotionType = (value: unknown): EmotionType => {
+  const raw = String(value || '').trim().toLowerCase();
+  if ((EMOTION_TYPES as readonly string[]).includes(raw)) return raw as EmotionType;
+  const legacy: Record<string, EmotionType> = {
+    guilt: 'regret', shame: 'regret', remorse: 'regret',
+    gratitude: 'relief', calm: 'relief', acceptance: 'relief',
+    sadness: 'loneliness', lonely: 'loneliness',
+    fear: 'anxiety', worry: 'anxiety', anger: 'anxiety',
+    love: 'longing', missing: 'longing',
+    happiness: 'hope', joy: 'hope',
+  };
+  return legacy[raw] || 'hope';
+};
+
+/** 由视星等与距离（秒差距）反推绝对星等：M = m - 5·log10(d/10) */
+export const absoluteMagnitude = (magnitude: number, distanceParsec: number): number => {
+  const d = Number.isFinite(distanceParsec) && distanceParsec > 0 ? distanceParsec : 10;
+  return magnitude - 5 * Math.log10(d / 10);
+};
+
 export interface EmotionResult {
   type: EmotionType;
   temperature: Temperature;
@@ -381,37 +408,35 @@ export const pickBestStar = <T extends StarLike>(stars: T[], targets: MatchTarge
   }
   return best;
 };
+/** 情绪 → 屏幕方位契合度（让不同情绪的信落在星穹不同角落） */
+export const skyAffinity = (s: StarLike, targets: MatchTargets): number => {
+  const skyDir = targets.skyDir;
+  if (!skyDir || !s.position) return 0;
+  const [px, py] = s.position;
+  const len = Math.hypot(px, py) || 1;
+  const nx = px / len, ny = py / len;
+  const dLen = Math.hypot(skyDir.x, skyDir.y) || 1;
+  const dx = skyDir.x / dLen, dy = skyDir.y / dLen;
+  return Math.max(0, nx * dx + ny * dy) * 0.35;
+};
+
 /**
  * 从候选恒星中选择契合的一颗，但带"分散"：避免所有人都挤到同一颗最亮的星上（会越来越刺眼）。
  * - 排除最刺眼的几颗（mag < -0.5），控制亮度上限
  * - 35% 概率在可见星池中随机散布（自然产生黄/紫/蓝等多彩、位置分散的星）
  * - 65% 概率在前 40 名契合星中做加权随机（契合仍占主导，但同情绪的人会分到不同星）
+ *
+ * 注意：这是无 seed 的旧算法，仅用于本地预览/兼容；服务端落库改用 pickAnchoredStar。
  */
 export const pickDistributedStar = <T extends StarLike>(stars: T[], targets: MatchTargets, rng: () => number = Math.random): T | null => {
   if (stars.length === 0) return null;
-  // 可见星池：排除最亮的几颗（避免刺眼），保留可观察的星
   const band = stars.filter((s) => s.magnitude >= -0.5 && s.magnitude <= 6.5);
   const pool = band.length > 0 ? band : stars;
 
-  // 情绪 → 屏幕方位契合度（让不同情绪的信落在星穹不同角落，不再全挤中部银河带）
-  const skyDir = targets.skyDir;
-  const skyScore = (s: StarLike): number => {
-    if (!skyDir || !s.position) return 0; // 无方位要求或星无坐标 → 不加不减
-    const [px, py] = s.position;
-    const len = Math.hypot(px, py) || 1;
-    const nx = px / len, ny = py / len;
-    const dLen = Math.hypot(skyDir.x, skyDir.y) || 1;
-    const dx = skyDir.x / dLen, dy = skyDir.y / dLen;
-    // 点积提升到 [0,1]：越朝目标方位得分越高（0.35 权重融入总分）
-    return Math.max(0, (nx * dx + ny * dy)) * 0.35;
-  };
-
-  // 风景散布：随机给一颗（位置/颜色都自然多样；仍优先情绪方位内的星）
   if (rng() < 0.35) {
     return pool[Math.floor(rng() * pool.length)];
   }
-  // 契合优先：契合度得分 - 方位加成 = 综合分（名次越靠前权重越高，但不垄断）
-  const scored = pool.map((s) => ({ s, score: starMatchScore(s, targets) - skyScore(s) }));
+  const scored = pool.map((s) => ({ s, score: starMatchScore(s, targets) - skyAffinity(s, targets) }));
   scored.sort((a, b) => a.score - b.score);
   const K = Math.min(40, scored.length);
   const top = scored.slice(0, K);
@@ -423,6 +448,201 @@ export const pickDistributedStar = <T extends StarLike>(stars: T[], targets: Mat
     if (r <= 0) return top[i].s;
   }
   return top[top.length - 1].s;
+};
+
+// ============================================================
+// 一信一星 · 确定性锚定（EADSM v1）
+// ============================================================
+
+/** 锚定策略版本：星表或排序规则升级时递增，保证历史信件可解释 */
+export const ANCHOR_POLICY_VERSION = 1;
+
+/** FNV-1a 32 位散列（跨端一致，无需 crypto 依赖） */
+export const hash32 = (input: string): number => {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+};
+
+/** 由 seed + 星 id 得到确定性均匀分布 [0,1) */
+const seededUnit = (seed: string, starId: number): number =>
+  (hash32(`${ANCHOR_POLICY_VERSION}|${seed}|${starId}`) + 0.5) / 4294967296;
+
+/** 星位指纹：可展示、可校验的短标识（同一 seed + 同一颗星恒定） */
+export const anchorFingerprint = (seed: string, starId: number): string =>
+  hash32(`${ANCHOR_POLICY_VERSION}|fp|${seed}|${starId}`).toString(36).padStart(8, '0').slice(0, 8);
+
+/**
+ * 星位凭证（Anchor Receipt）
+ * 把 seed + 星 id + 指纹压成一条可离线复核的短回执，不包含任何信件正文。
+ * 客户端/第三方只需 seed 与 starId 即可复算，用于分享卡片防篡改与"这颗星确实属于这封信"的校验。
+ */
+export const anchorReceipt = (seed: string, starId: number): string => {
+  const fingerprint = anchorFingerprint(seed, starId);
+  const check = hash32(`receipt|${ANCHOR_POLICY_VERSION}|${seed}|${starId}|${fingerprint}`)
+    .toString(36)
+    .padStart(7, '0')
+    .slice(0, 7);
+  return `sf1.${starId.toString(36)}.${fingerprint}.${check}`;
+};
+
+export const verifyAnchorReceipt = (receipt: string, seed: string, starId: number): boolean =>
+  receipt === anchorReceipt(seed, starId);
+
+export interface AnchoredStar<T> {
+  star: T;
+  /** 契合度名次（0 = 最契合） */
+  rank: number;
+  /** 与目标的综合分（越小越契合） */
+  score: number;
+  /** 星位指纹（分享卡片/回访校验用） */
+  fingerprint: string;
+  /** 星位凭证（seed + starId 可离线复算） */
+  receipt: string;
+  /** true 表示候选池已被占满，本次发生复用（正常运营不会发生） */
+  collision: boolean;
+}
+
+// ============================================================
+// 情绪共鸣频段（ERF：Emotion Resonance Fingerprint）
+// ============================================================
+
+/** ERF 只依赖已存的情绪维度，不读取正文，因此可安全用于匿名相似度计算 */
+export type EmotionSignal = Pick<
+  EmotionResult,
+  'type' | 'temperature' | 'weight' | 'timeFeel' | 'intensity' | 'valence' | 'arousal' | 'dominance'
+>;
+
+const RESONANCE_TYPES: readonly EmotionType[] = ['longing', 'regret', 'relief', 'anxiety', 'loneliness', 'hope'];
+const RESONANCE_TEMPS: readonly Temperature[] = ['warm', 'neutral', 'cold'];
+const RESONANCE_TIMES: readonly TimeFeel[] = ['past', 'present', 'future'];
+
+const clampUnit = (v: number, center: number, half: number): number => {
+  if (!Number.isFinite(v)) return 0;
+  return Math.max(-1, Math.min(1, (v - center) / half));
+};
+
+/** 17 维情绪信号：6 类 one-hot + 3 温度 + 3 时间感 + 5 个连续维度 */
+const resonanceVector = (e: EmotionSignal): number[] => {
+  const vec = new Array<number>(17).fill(0);
+  const typeIdx = RESONANCE_TYPES.indexOf(e.type);
+  if (typeIdx >= 0) vec[typeIdx] = 1.2;
+  vec[6 + Math.max(0, RESONANCE_TEMPS.indexOf(e.temperature))] = 0.6;
+  vec[9 + Math.max(0, RESONANCE_TIMES.indexOf(e.timeFeel))] = 0.8;
+  vec[12] = clampUnit(e.valence, 5, 5);
+  vec[13] = clampUnit(e.arousal, 5, 5);
+  vec[14] = clampUnit(e.dominance, 5, 5);
+  vec[15] = clampUnit(e.intensity, 5.5, 4.5);
+  vec[16] = clampUnit(e.weight, 5.5, 4.5);
+  return vec;
+};
+
+/**
+ * 情绪 → 32 位共鸣频段（SimHash）
+ *
+ * 用途：不读正文也能判断两封信"情绪是否同频"，用于同频回声、匿名共鸣统计。
+ * 同一情绪向量恒定；轻微变化只翻转少量 bit，可用汉明距离度量相似度。
+ */
+export const emotionResonanceBand = (e: EmotionSignal): string => {
+  const vec = resonanceVector(e);
+  let bits = 0;
+  for (let b = 0; b < 32; b++) {
+    let sum = 0;
+    for (let d = 0; d < vec.length; d++) {
+      const sign = (hash32(`erf|${ANCHOR_POLICY_VERSION}|${b}|${d}`) & 1) === 1 ? 1 : -1;
+      sum += sign * vec[d];
+    }
+    // 空向量固定为 0，避免"无情绪"被随机分桶
+    if (sum > 0) bits |= 1 << b;
+  }
+  return `ERF-${(bits >>> 0).toString(16).padStart(8, '0').toUpperCase()}`;
+};
+
+/** 两个共鸣频段的汉明距离（0=同频，32=完全相反）；非法输入返回 32 */
+export const resonanceDistance = (a: string, b: string): number => {
+  const parse = (s: string): number => {
+    const m = /^ERF-([0-9A-F]{8})$/i.exec(String(s || '').trim());
+    return m ? parseInt(m[1], 16) : -1;
+  };
+  const x = parse(a);
+  const y = parse(b);
+  if (x < 0 || y < 0) return 32;
+  let v = (x ^ y) >>> 0;
+  let count = 0;
+  while (v) {
+    v &= v - 1;
+    count++;
+  }
+  return count;
+};
+
+/**
+ * EADSM（Emotion-Anchored Deterministic Star Mapping）
+ *
+ * 解决的问题：旧算法用 Math.random()，同一封信在不同设备/不同重试下会落到不同星，
+ * 且多封信可能抢同一颗星，破坏"我的星"的唯一性与可回访性。
+ *
+ * 做法：
+ * 1. 先按真实天文参数（B-V、视星等、绝对星等、距离）与情绪方位打分排序；
+ * 2. 用 seed 对每颗候选星做加权 rendezvous 散列：
+ *      key_i = -ln(u_i) / w_i,  w_i = 1/(1+rank_i)^1.3
+ *    取 key 最小的星。权重让高契合星更可能被选中，但不会垄断；
+ * 3. 已被占用的星（claimedIds）直接跳过，于是"一封信一颗星"；
+ * 4. 同一 seed + 同一星表 → 永远同一颗星；星表增删时只有少量星会重排
+ *    （rendezvous 散列的最小重映射性质）。
+ */
+export const pickAnchoredStar = <T extends StarLike & { id: number }>(
+  stars: T[],
+  targets: MatchTargets,
+  seed: string,
+  claimedIds?: ReadonlySet<number>,
+): AnchoredStar<T> | null => {
+  if (stars.length === 0) return null;
+
+  const band = stars.filter((s) => s.magnitude >= -0.5 && s.magnitude <= 6.5);
+  const pool = band.length > 0 ? band : stars;
+  const scored = pool
+    .map((s) => ({ s, score: starMatchScore(s, targets) - skyAffinity(s, targets) }))
+    .sort((a, b) => a.score - b.score || a.s.id - b.s.id);
+
+  let best: { s: T; score: number; rank: number } | null = null;
+  let bestKey = Infinity;
+  for (let i = 0; i < scored.length; i++) {
+    const candidate = scored[i];
+    if (claimedIds?.has(candidate.s.id)) continue;
+    const weight = 1 / Math.pow(1 + i, 1.3);
+    const key = -Math.log(seededUnit(seed, candidate.s.id)) / weight;
+    if (key < bestKey) {
+      bestKey = key;
+      best = { ...candidate, rank: i };
+    }
+  }
+
+  if (best) {
+    return {
+      star: best.s,
+      rank: best.rank,
+      score: best.score,
+      fingerprint: anchorFingerprint(seed, best.s.id),
+      receipt: anchorReceipt(seed, best.s.id),
+      collision: false,
+    };
+  }
+
+  // 候选池已全部被占用：回退到最契合的一颗，明确标记 collision（不丢信）
+  const fallback = scored[0];
+  if (!fallback) return null;
+  return {
+    star: fallback.s,
+    rank: 0,
+    score: fallback.score,
+    fingerprint: anchorFingerprint(seed, fallback.s.id),
+    receipt: anchorReceipt(seed, fallback.s.id),
+    collision: true,
+  };
 };
 
 // ============================================================

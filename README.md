@@ -34,6 +34,20 @@ npm run dev
 - 状态管理：Zustand
 - 构建工具：Vite 5
 
+## 多实例 / 生产部署
+
+默认的 `sql.js` 是单文件 WASM SQLite，适合单机演示：数据在进程内缓存，约 800ms 节流写回 `star_post.db`。**不要让多个实例同时写同一个 `star_post.db`**，否则后写会覆盖先写。
+
+需要多实例 / 水平扩容时切 MySQL：
+
+1. 准备 MySQL 8，导入 `server-data/mysql-schema.sql`（服务启动时也会自动建表）。
+2. 配置 `MYSQL_ENABLED=true`、`MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`。
+3. 把现有 SQLite 数据迁过去：`npx tsx scripts/migrate-sqljs-to-mysql.ts`（先备份，脚本会跳过已存在的 id）。
+4. 所有实例连同一个 MySQL，并配置**同一把** `ENCRYPT_KEY`；否则各实例互相读不了对方写入的信件。
+5. 回滚：删除 `MYSQL_ENABLED` 或设为 `false`，重新用单机 `star_post.db` 启动。
+
+更完整的微信云托管步骤见 [docs/微信云托管部署指南.md](docs/微信云托管部署指南.md)。
+
 ## 线上演示
 
 https://starfield-postoffice-production.up.railway.app

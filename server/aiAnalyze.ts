@@ -29,6 +29,15 @@ const GLM_API_KEY = process.env.GLM_API_KEY || '';
 const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/v1/chat/completions';
 const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY || '';
 
+/**
+ * AI 情绪分析总开关，默认关闭。
+ *
+ * 产品原则：信件正文不出服务器，情绪只走本地规则引擎（emotionCore）。
+ * 即使部署环境里存在 GLM/DEEPSEEK 密钥，也不会把用户原文发给第三方。
+ * 需要临时启用时显式设置 AI_EMOTION_ENABLED=1。
+ */
+const AI_EMOTION_ENABLED = process.env.AI_EMOTION_ENABLED === '1';
+
 export const AI_PROMPT = `你是一个细腻的中文情绪分析专家。请设身处地读懂这段文字背后的情绪——包括克制、反讽、口是心非的复杂表达。
 只输出严格 JSON（不要包含任何其他文字、注释或标点说明）：
 
@@ -72,11 +81,11 @@ const VALID_TYPES = ['longing', 'regret', 'relief', 'anxiety', 'loneliness', 'ho
 const VALID_TEMPS = ['warm', 'neutral', 'cold'];
 const VALID_TIMES = ['past', 'present', 'future'];
 
-/** 是否已配置任一 AI 提供方 */
+/** 是否已配置任一 AI 提供方（受总开关约束：默认关闭即视为未启用） */
 export const AI_STATUS = {
-  glm: !!GLM_API_KEY,
-  deepseek: !!DEEPSEEK_API_KEY,
-  enabled: !!GLM_API_KEY || !!DEEPSEEK_API_KEY,
+  glm: AI_EMOTION_ENABLED && !!GLM_API_KEY,
+  deepseek: AI_EMOTION_ENABLED && !!DEEPSEEK_API_KEY,
+  enabled: AI_EMOTION_ENABLED && (!!GLM_API_KEY || !!DEEPSEEK_API_KEY),
 };
 
 /** 从模型输出中提取并校验情绪 JSON（任一字段非法即判失败，走降级）。导出供单测 */
@@ -166,6 +175,8 @@ const callProvider = async (
 /** AI 分析主入口：GLM → DeepSeek → null（失败一律静默降级）。
  *  注意：provider 在调用时读取 env（而非模块加载时固化），便于测试注入与配置热改。 */
 export const analyzeWithAI = async (text: string): Promise<AIAnalysis | null> => {
+  // 总开关关闭时直接返回 null：不发起任何外发请求，调用方降级到本地规则引擎
+  if (!AI_EMOTION_ENABLED) return null;
   const glmKey = process.env.GLM_API_KEY || '';
   const deepseekKey = process.env.DEEPSEEK_API_KEY || '';
   const providers = [

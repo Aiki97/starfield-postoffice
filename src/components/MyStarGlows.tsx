@@ -10,6 +10,7 @@ import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useStarStore, type StarLetter } from '../store/starStore';
 import type { StarData } from '../utils/parseHYG';
+import { latestPerStar } from '../utils/starGlow';
 
 /** 情绪 → 辉光色（温柔而亮眼，让"我的星"在星海里被一眼认出） */
 const EMOTION_GLOW: Record<string, string> = {
@@ -54,7 +55,7 @@ export const MyStarGlows = () => {
 
   // 每颗认领的星 → 找到它在星表里的位置（无法定位的跳过）
   const items = useMemo(() => {
-    const list = letters
+    const list = latestPerStar(letters)
       .map((l) => ({ l, star: stars.find((s) => s.id === l.starId) }))
       .filter((x): x is { l: StarLetter; star: StarData } => !!x.star);
     refs.current = list.map(() => null);

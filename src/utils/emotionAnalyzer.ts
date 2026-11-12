@@ -15,7 +15,7 @@ import { xhrFetch } from './fetchWrapper';
 import {
   analyzeEmotionLocal,
   buildMatchTargets,
-  pickBestStar,
+  pickAnchoredStar,
   type EmotionResult,
   type StarLike,
 } from './emotionCore';
@@ -114,25 +114,36 @@ export const analyzeEmotion = async (text: string): Promise<EmotionVector> => {
 
 /**
  * 基于情绪向量匹配最合适的恒星
- * 统一使用 emotionCore 的目标计算与评分（与后端 server.ts 完全一致）
+ * 与后端共用 EADSM v1：同一 seed + 同一星表 → 同一颗星。
  */
-export const matchStar = (emotion: EmotionVector, stars: StarData[]): StarData | null => {
+export const matchStar = (emotion: EmotionVector, stars: StarData[], seed: string): StarData | null => {
   if (stars.length === 0) return null;
   const targets = buildMatchTargets(emotion);
-  return pickBestStar<StarLike & { [k: string]: unknown }>(
-    stars as unknown as (StarLike & { [k: string]: unknown })[],
+  const anchored = pickAnchoredStar(
+    stars as unknown as (StarLike & { id: number })[],
     targets,
-  ) as StarData | null;
+    seed,
+  );
+  return (anchored?.star ?? null) as StarData | null;
 };
 
 /**
  * 完整流程：分析情绪 + 匹配恒星
+ * seed 由调用方生成并在重试时复用，保证本地兜底也满足"一信一星"。
  */
 export const analyzeAndMatchStar = async (
   text: string,
   stars: StarData[],
-): Promise<{ emotion: EmotionVector; star: StarData | null }> => {
-  const emotion = await analyzeEmotion(text);
-  const star = matchStar(emotion, stars);
-  return { emotion, star };
+  emotionHint?: string,
+  seed?: string,
+): Promise<{ emotion: EmotionVector; star: StarData | null; seed: string }> => {
+  const analyzed = await analyzeEmotion(text);
+  // 用户自选情绪标签（选择/识别二选一）：自选优先，本地分析补齐其余维度
+  const emotion: EmotionVector =
+    emotionHint && ['longing', 'regret', 'anxiety', 'loneliness', 'hope', 'relief'].includes(emotionHint)
+      ? { ...analyzed, type: emotionHint as EmotionVector['type'] }
+      : analyzed;
+  const anchorSeed = seed || `sf1-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const star = matchStar(emotion, stars, anchorSeed);
+  return { emotion, star, seed: anchorSeed };
 };

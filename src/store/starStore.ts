@@ -80,6 +80,8 @@ const KID_KEY = 'starfield-postoffice-kid-mode';
 const FONT_KEY = 'starfield-postoffice-font-large';
 /** 星座连线开关（默认关闭：88 星座连线常驻会干扰沉浸感，按需打开） */
 const CONSTELLATION_KEY = 'starfield-postoffice-show-constellations';
+/** 已举报折叠的公开信（本地立即消失，刷新后也不复活；服务端阈值折叠对所有人生效） */
+const HIDDEN_PUBLIC_KEY = 'starfield-postoffice-hidden-public';
 
 /** 读回声发送记录 */
 const loadSentEchoes = (): Set<string> => {
@@ -137,6 +139,15 @@ const loadLargeFont = (): boolean => {
     return localStorage.getItem(FONT_KEY) === '1';
   } catch { /* ignore */ }
   return false;
+};
+
+/** 读已折叠的公开信 id */
+const loadHiddenPublic = (): string[] => {
+  try {
+    const raw = localStorage.getItem(HIDDEN_PUBLIC_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch { /* ignore */ }
+  return [];
 };
 
 /** 读星座连线开关（默认关闭） */
@@ -212,8 +223,12 @@ interface StarStore {
 
   /** 公开星穹数据 */
   publicStars: PublicStar[];
-  /** 设置公开星穹（从后端加载） */
+  /** 设置公开星穹（从后端加载；本地已折叠的不会再出现） */
   setPublicStars: (stars: PublicStar[]) => void;
+  /** 本地已折叠的公开信 id（举报后立即隐藏） */
+  hiddenPublicIds: string[];
+  /** 举报成功后折叠这封信：本地立即移除并记住，服务端也会按举报阈值自动折叠 */
+  hidePublicStar: (id: number | string) => void;
   /** 向公开星穹发送回声（emotionId 为后端 emotions.id） */
   sendEcho: (emotionId: number | string, echoType: EchoType) => void;
   /** 公开星回声回滚 */
@@ -363,8 +378,28 @@ export const useStarStore = create<StarStore>((set, get) => ({
   cameraTarget: null,
   setCameraTarget: (target) => set({ cameraTarget: target }),
 
-  publicStars: PRESET_PUBLIC_STARS,
-  setPublicStars: (stars) => set({ publicStars: stars }),
+  // 生产构建不预置假信；开发模式保留少量样例，便于无后端时调试星穹
+  publicStars: (import.meta.env.DEV ? PRESET_PUBLIC_STARS : []).filter(
+    (s) => !loadHiddenPublic().includes(String(s.id)),
+  ),
+  hiddenPublicIds: loadHiddenPublic(),
+  setPublicStars: (stars) => {
+    const hidden = get().hiddenPublicIds;
+    set({
+      publicStars: hidden.length
+        ? stars.filter((s) => !hidden.includes(String(s.id)))
+        : stars,
+    });
+  },
+  hidePublicStar: (id) => {
+    const key = String(id);
+    const ids = Array.from(new Set([...get().hiddenPublicIds, key]));
+    try { localStorage.setItem(HIDDEN_PUBLIC_KEY, JSON.stringify(ids)); } catch { /* ignore */ }
+    set({
+      hiddenPublicIds: ids,
+      publicStars: get().publicStars.filter((s) => String(s.id) !== key),
+    });
+  },
   sendEcho: (emotionId, echoType) => {
     const next = get().publicStars.map((s) =>
       String(s.id) === String(emotionId)

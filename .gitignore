@@ -52,3 +52,13 @@ _archive_legacy/
 
 # 腾讯云部署打包产物（含 dist 副本，体积大且频繁重置）
 tencent_deploy/
+
+# 本地竞品证据、专利/投资材料与工作记忆（含截图、第三方页面和个人信息；PUBLIC 仓库不入库）
+outputs/
+专利申报材料/
+.workbuddy/
+星穹邮局_UI设计提案.html
+docs/星穹邮局_投资人一页版_*.md
+docs/星穹邮局_投资梳理与融资行动方案_*.md
+docs/research/专利候选算法_*.md
+server-data/archive/

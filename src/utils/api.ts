@@ -48,13 +48,32 @@ export interface StarResult {
 /** 提交返回的情绪向量：reply/advice 为 AI 疏导链路的可选增强字段（GLM 未给出时后端已用本地模板兜底） */
 export type SubmitEmotion = EmotionVector & { reply?: string; advice?: string };
 
+/** HTTP 错误（带业务 code，便于前端区分「在途配额已满」等可解释失败） */
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export interface SubmitResult {
   success: boolean;
   id: number;
   emotion: SubmitEmotion;
   star: StarResult;
+  /** 公开信件的飞行状态：in_flight 表示还在飞，抵达前仅作者可见 */
+  flight?: { status: 'in_flight' | 'private'; minutes: number };
   /** 危机干预：命中自伤/抑郁关键词时触发（合规红线落地） */
   crisis?: { triggered: boolean; message: string };
+  /** EADSM 星位锚定：同一封信可凭指纹/回执回访、校验，不含正文 */
+  anchor?: { fingerprint: string; receipt: string; rank: number; collision: boolean };
+  /** 情绪共鸣频段（ERF-XXXXXXXX），用于匿名同频匹配 */
+  resonance?: string;
 }
 
 export interface PublicStarItem {
@@ -87,6 +106,12 @@ export interface PublicStarItem {
   echo_understand: number;
   echo_better: number;
   echo_cheer: number;
+  /** 情绪共鸣频段（ERF-XXXXXXXX，仅由情绪维度得出，不含正文） */
+  resonance?: string;
+  /** 密文无法解密时为 true（正文为占位文案） */
+  locked?: boolean;
+  /** 1=危机内容，仅自己可见 */
+  risk?: number;
 }
 
 export interface MyStarItem {
@@ -102,6 +127,10 @@ export interface MyStarItem {
   dominance: number;
   star_id: number;
   is_public: number;
+  /** 信件状态：in_flight=飞行中（仅自己可见），visible=已抵达公共星穹 */
+  status?: 'in_flight' | 'visible';
+  /** 飞行剩余秒数（仅 in_flight 有意义，已抵达为 0 或负数） */
+  flight_remaining_sec?: number;
   created_at: string;
   ra: number;
   dec: number;
@@ -120,6 +149,9 @@ export interface MyStarItem {
   echo_understand: number;
   echo_better: number;
   echo_cheer: number;
+  resonance?: string;
+  locked?: boolean;
+  risk?: number;
 }
 
 /** 情绪趋势（GET /api/my/trends 返回；level=none 时不打扰，前端不展示） */
@@ -145,10 +177,14 @@ export interface MoodTrend {
 // API 方法
 // ============================================================
 
-/** 投递星星（情绪分析 + 匹配 + 存储） */
+/** 投递星星（情绪分析 + 匹配 + 存储）
+ *  emotionHint：用户自选情绪标签（产品规格"选择/识别二选一"），可选；
+ *  服务端与本地引擎在有时以自选为准，AI 仅补齐其余维度 */
 export const submitStar = async (
   content: string,
   isPublic = true,
+  emotionHint?: string,
+  seed?: string,
 ): Promise<SubmitResult> => {
   const res = await xhrFetch(`${API_BASE}/stars/submit`, {
     method: 'POST',
@@ -157,12 +193,14 @@ export const submitStar = async (
       content,
       userId: getUserId(),
       isPublic,
+      ...(emotionHint ? { emotionHint } : {}),
+      ...(seed ? { seed } : {}),
     }),
   });
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-    throw new Error(err.error || '提交失败');
+    throw new ApiError(err.error || '提交失败', res.status, err.code);
   }
 
   return res.json();
@@ -220,7 +258,7 @@ export const sendEcho = async (
 export const sendReport = async (
   emotionId: number | string,
   reason: string,
-): Promise<void> => {
+): Promise<{ reports?: number; folded?: boolean }> => {
   const res = await xhrFetch(`${API_BASE}/reports`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -230,10 +268,12 @@ export const sendReport = async (
       reason,
     }),
   });
+  if (res.status === 409) return {};
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw new Error(err.error || '举报失败');
   }
+  return await res.json().catch(() => ({}));
 };
 
 /** 检查后端是否可用 */

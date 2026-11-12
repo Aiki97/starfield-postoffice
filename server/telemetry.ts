@@ -28,10 +28,12 @@ import crypto from 'crypto';
 /**
  * 加密文本：encrypt:<iv-hex>:<tag-hex>:<cipher-hex>
  * ENCRYPT_KEY 需为 64 位 hex（32 字节）或解码后 32 字节的 base64
+ *
+ * 密钥轮换：ENCRYPT_KEY_OLD 可填一个或多个旧密钥（逗号分隔，仅用于解密）。
+ * 这样换新密钥后历史信件仍可读，不会因为「找不到旧密钥」直接变成不可恢复的密文。
  */
 let keyWarned = false;
-export const getEncryptKey = (): Buffer | null => {
-  const raw = process.env.ENCRYPT_KEY || '';
+const parseEncryptKey = (raw: string): Buffer | null => {
   if (!raw) return null;
   try {
     if (/^[0-9a-fA-F]{64}$/.test(raw)) return Buffer.from(raw, 'hex');
@@ -41,12 +43,26 @@ export const getEncryptKey = (): Buffer | null => {
   } catch {
     /* fallthrough */
   }
-  if (!keyWarned) {
-    keyWarned = true;
-    console.error('❌ [security] ENCRYPT_KEY 格式无效（需 64 位 hex 或 32 字节 base64），已回退明文存储');
-  }
   return null;
 };
+
+/** 解密候选密钥：当前密钥优先，其后是轮换前的旧密钥 */
+const getEncryptKeys = (): Buffer[] => {
+  const rawList = [process.env.ENCRYPT_KEY, process.env.ENCRYPT_KEY_OLD]
+    .filter((v): v is string => Boolean(v))
+    .join(',')
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
+  const keys = rawList.map(parseEncryptKey).filter((k): k is Buffer => k !== null);
+  if (rawList.length > 0 && keys.length < rawList.length && !keyWarned) {
+    keyWarned = true;
+    console.error('❌ [security] ENCRYPT_KEY / ENCRYPT_KEY_OLD 格式无效（需 64 位 hex 或 32 字节 base64），无效项已忽略');
+  }
+  return keys;
+};
+
+export const getEncryptKey = (): Buffer | null => getEncryptKeys()[0] ?? null;
 
 /** 内容是否应加密存储 */
 export const shouldEncrypt = (): boolean => {
@@ -65,17 +81,20 @@ export const encryptContent = (plain: string): string => {
 };
 
 export const decryptContent = (stored: string): string => {
-  const key = getEncryptKey();
-  if (!key) return stored; // 无密钥：按明文返回
+  const keys = getEncryptKeys();
+  if (keys.length === 0) return stored; // 无密钥：按明文返回
   if (!stored.startsWith('enc:v1:')) return stored; // 历史明文数据
-  try {
-    const [, , ivHex, tagHex, dataHex] = stored.split(':');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
-    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-    return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
-  } catch {
-    return '[内容解密失败]';
+  for (const key of keys) {
+    try {
+      const [, , ivHex, tagHex, dataHex] = stored.split(':');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+      decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+      return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
+    } catch {
+      /* 换下一把旧密钥 */
+    }
   }
+  return '[内容解密失败]';
 };
 
 // ============================================================
@@ -84,7 +103,7 @@ export const decryptContent = (stored: string): string => {
 
 const KNOWN_EVENTS = new Set([
   'page_view', 'session_start', 'session_end', 'letter_written', 'letter_cancelled',
-  'echo_sent', 'knowledge_viewed', 'collect_added', 'constellation_viewed',
+  'echo_sent', 'knowledge_viewed', 'collect_added', 'collect_removed', 'constellation_viewed',
   'constellations_on', 'constellations_off',
   'capsule_created', 'kid_mode_on', 'kid_mode_off', 'font_large_on', 'font_large_off',
 ]);
@@ -129,4 +148,17 @@ export const normalizeTelemetry = (raw: unknown): TelemetryEvent | null => {
   }
 
   return { event, uidHash: uidRaw.slice(0, 64), ts, meta };
+};
+
+/**
+ * 批量校验：客户端会把多条事件合成数组一次上报（节流 8s/5 条）。
+ * 之前服务端只接受单对象，数组请求会被整体判 400，导致大部分埋点丢失。
+ * 这里统一成数组入口，单条与批量都兼容；上限 20 条防止被塞爆。
+ */
+export const normalizeTelemetryBatch = (raw: unknown, max = 20): TelemetryEvent[] => {
+  const items = Array.isArray(raw) ? raw : [raw];
+  if (items.length === 0 || items.length > max) return [];
+  return items
+    .map((item) => normalizeTelemetry(item))
+    .filter((item): item is TelemetryEvent => item !== null);
 };

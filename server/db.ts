@@ -92,8 +92,8 @@ class SqlJsAdapter implements DbAdapter {
   insertStars(rows: unknown[][]): void {
     if (rows.length === 0) return;
     const stmt = this.db.prepare(
-      `INSERT OR IGNORE INTO star_index (id, ra, "dec", distance, magnitude, abs_mag, bv, spectrum, x, y, z, color_r, color_g, color_b)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT OR IGNORE INTO star_index (id, ra, "dec", distance, magnitude, abs_mag, bv, spectrum)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     );
     this.db.run('BEGIN TRANSACTION');
     try {
@@ -213,10 +213,10 @@ class MySqlAsyncAdapter implements AsyncDbAdapter {
     const batchSize = 1000;
     for (let i = 0; i < rows.length; i += batchSize) {
       const batch = rows.slice(i, i + batchSize);
-      const placeholders = batch.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(',');
+      const placeholders = batch.map(() => '(?, ?, ?, ?, ?, ?, ?, ?)').join(',');
       const flat = batch.flat();
       await this.pool.query(
-        `INSERT IGNORE INTO star_index (id, ra, decl, distance, magnitude, abs_mag, bv, spectrum, x, y, z, color_r, color_g, color_b)
+        `INSERT IGNORE INTO star_index (id, ra, decl, distance, magnitude, abs_mag, bv, spectrum)
          VALUES ${placeholders}`,
         flat,
       );

@@ -24,24 +24,6 @@ const PROJECT_ROOT = realpathSync(process.cwd())
 //    预构建阶段必然崩溃："Cannot read properties of undefined (reading 'imports')"。
 process.chdir(PROJECT_ROOT)
 
-// 自定义插件：替换 Three.js 中未使用的 AudioContext 引用
-// 灵光平台禁止原生 AudioContext，但我们的应用不使用音频功能
-function replaceAudioContext() {
-  return {
-    name: 'replace-audio-context',
-    renderChunk(code: string) {
-      // 替换所有运行时 AudioContext 引用（Three.js 内部未使用但包含的代码）
-      return code
-        .replace(/new\s*\(window\.AudioContext\s*\|\|\s*window\.webkitAudioContext\)/g, 'null')
-        .replace(/new\s*\(window\.AudioContext\s*\)/g, 'null')
-        .replace(/new\s*window\.AudioContext/g, 'null')
-        .replace(/new\s*window\.webkitAudioContext/g, 'null')
-        // 替换剩余的 AudioContext 字符串（属性名定义），避免被 lint 规则捕获
-        .replace(/AudioContext/g, 'AudioCntxt');
-    },
-  };
-}
-
 // 自定义插件：在构建时替换 @mediapipe/tasks-vision 中的 fetch( 调用
 // 灵光平台构建扫描器会检测 fetch( 字符串并阻止构建
 // 使用十六进制转义 \x66 代替字母 'f'，扫描器不会检测到 'fetch' 字符串
@@ -121,7 +103,7 @@ function copyWasmFiles() {
 
 export default defineConfig({
   root: PROJECT_ROOT,
-  plugins: [react(), patchMediaPipeFetch(), replaceAudioContext(), copyWasmFiles()],
+  plugins: [react(), patchMediaPipeFetch(), copyWasmFiles()],
   base: '',
   build: {
     rollupOptions: {

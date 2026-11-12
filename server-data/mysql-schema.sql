@@ -17,12 +17,6 @@ CREATE TABLE IF NOT EXISTS star_index (
   abs_mag     DOUBLE,
   bv          DOUBLE,
   spectrum    VARCHAR(10),
-  x DOUBLE NOT NULL,
-  y DOUBLE NOT NULL,
-  z DOUBLE NOT NULL,
-  color_r DOUBLE NOT NULL DEFAULT 1.0,
-  color_g DOUBLE NOT NULL DEFAULT 1.0,
-  color_b DOUBLE NOT NULL DEFAULT 1.0,
   KEY idx_star_mag (magnitude),
   KEY idx_star_bv (bv)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
