@@ -146,7 +146,7 @@ export const ShareCard = ({
       ['距离', `${(star.distance * 3.262).toFixed(1)} 光年`],
       ['视星等', star.magnitude.toFixed(2)],
       ['光谱型', star.spectrum || '—'],
-      ['赤经', `${star.ra.toFixed(1)}°`],
+      ['赤经', `${(star.ra * 15).toFixed(1)}°`],
       ['赤纬', `${star.dec.toFixed(1)}°`],
       ['情绪强度', `${emotionIntensity}/10`],
       ['情绪重量', `${emotionWeight}/10`],

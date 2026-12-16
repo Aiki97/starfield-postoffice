@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import type { StarData } from '../utils/parseHYG';
 import type { StarKnowledge } from '../data/starKnowledge';
+import type { SkyEpoch } from '../utils/skyOrientation';
+import { normalizeDelivery, type DeliveryState } from '../utils/deliveryState';
 
 /** 情绪维度参数 */
 export interface EmotionVector {
@@ -50,6 +52,8 @@ export interface StarLetter {
   emotionId?: number;
   /** 时间胶囊：指定开启时间（ms），未到时间内容封印（寄给未来的自己） */
   capsuleOpenAt?: number;
+  /** 投递状态：sent=服务端已收下；local=仅在本机（断网降级，尚未送达） */
+  delivery: DeliveryState;
 }
 
 /** 公开星穹中的他人信件（匿名） */
@@ -82,6 +86,33 @@ const FONT_KEY = 'starfield-postoffice-font-large';
 const CONSTELLATION_KEY = 'starfield-postoffice-show-constellations';
 /** 已举报折叠的公开信（本地立即消失，刷新后也不复活；服务端阈值折叠对所有人生效） */
 const HIDDEN_PUBLIC_KEY = 'starfield-postoffice-hidden-public';
+/** 星海探索足迹：去过的知名恒星 / 星座 */
+const VISITED_KEY = 'starfield-postoffice-visited';
+/** 视角模式：真实天球（默认）/ 程序银河 */
+const VIEW_MODE_KEY = 'starfield-postoffice-view-mode';
+/** 夜空模式（红色弱光，保护暗适应） */
+const NIGHT_KEY = 'starfield-postoffice-night-mode';
+
+/** 视角模式 */
+export type ViewMode = 'sky' | 'galaxy';
+
+/** 读视角模式（默认真实天球） */
+const loadViewMode = (): ViewMode => {
+  try {
+    return localStorage.getItem(VIEW_MODE_KEY) === 'galaxy' ? 'galaxy' : 'sky';
+  } catch {
+    return 'sky';
+  }
+};
+
+/** 读夜空模式（默认关闭） */
+const loadNightMode = (): boolean => {
+  try {
+    return localStorage.getItem(NIGHT_KEY) === '1';
+  } catch {
+    return false;
+  }
+};
 
 /** 读回声发送记录 */
 const loadSentEchoes = (): Set<string> => {
@@ -106,6 +137,28 @@ const loadCollections = (): StarKnowledge[] => {
     if (raw) return JSON.parse(raw);
   } catch { /* ignore */ }
   return [];
+};
+
+/** 读探索足迹 */
+const loadVisited = (): { stars: string[]; constellations: string[] } => {
+  try {
+    const raw = localStorage.getItem(VISITED_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        stars: Array.isArray(parsed.stars) ? parsed.stars : [],
+        constellations: Array.isArray(parsed.constellations) ? parsed.constellations : [],
+      };
+    }
+  } catch { /* ignore */ }
+  return { stars: [], constellations: [] };
+};
+
+/** 写探索足迹 */
+const saveVisited = (visited: { stars: string[]; constellations: string[] }) => {
+  try {
+    localStorage.setItem(VISITED_KEY, JSON.stringify(visited));
+  } catch { /* ignore */ }
 };
 
 /** 读星星命名 */
@@ -162,7 +215,13 @@ const loadShowConstellations = (): boolean => {
 const loadLetters = (): StarLetter[] => {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        // 旧数据没有 delivery 字段：按 sent 读（无从分辨当时是否断网降级）
+        return (parsed as StarLetter[]).map((l) => ({ ...l, delivery: normalizeDelivery(l.delivery) }));
+      }
+    }
   } catch { /* ignore */ }
   return [];
 };
@@ -220,6 +279,9 @@ interface StarStore {
 
   cameraTarget: [number, number, number] | null;
   setCameraTarget: (target: [number, number, number] | null) => void;
+  /** 航点飞行目标（世界坐标），非空时相机连续位移到该点 */
+  flightTarget: [number, number, number] | null;
+  setFlightTarget: (target: [number, number, number] | null) => void;
 
   /** 公开星穹数据 */
   publicStars: PublicStar[];
@@ -238,6 +300,12 @@ interface StarStore {
   collections: StarKnowledge[];
   toggleCollect: (knowledge: StarKnowledge) => void;
   hasCollected: (name: string) => boolean;
+
+  /** 探索足迹：去过的知名恒星名 / 星座 id */
+  visitedStars: string[];
+  visitedConstellations: string[];
+  markStarVisited: (name: string) => void;
+  markConstellationVisited: (id: string) => void;
 
   /** 星星命名（认领感） */
   starNames: Record<number, string>;
@@ -258,6 +326,18 @@ interface StarStore {
   /** 大字体模式（老年友好：全局 UI 放大） */
   largeFont: boolean;
   setLargeFont: (on: boolean) => void;
+
+  /** 视角模式：真实天球（默认）/ 程序银河 */
+  viewMode: ViewMode;
+  setViewMode: (mode: ViewMode) => void;
+
+  /** 夜空模式：整体红光/降亮，适合深夜看完星空直接睡 */
+  nightMode: boolean;
+  setNightMode: (on: boolean) => void;
+
+  /** 时刻天球：non-null 时把星空摆到该时刻/地点的地平坐标 */
+  skyEpoch: SkyEpoch | null;
+  setSkyEpoch: (epoch: SkyEpoch | null) => void;
 
   /** 星座连线开关（默认关闭，避免 88 星座常驻干扰沉浸感） */
   showConstellations: boolean;
@@ -313,6 +393,8 @@ interface StarStore {
   removeShootingStar: (id: number) => void;
 }
 
+const initialVisited = loadVisited();
+
 export const useStarStore = create<StarStore>((set, get) => ({
   stars: [],
   setStars: (stars) => set({ stars }),
@@ -331,10 +413,9 @@ export const useStarStore = create<StarStore>((set, get) => ({
     const remoteByStar = new Map(remote.map((l) => [l.starId, l]));
     // 服务端优先：同 starId 用服务端数据（含 emotionId/回声计数），本地独有的保留
     const merged = [...local.map((l) => remoteByStar.get(l.starId) || l), ...remote.filter((r) => !local.some((l) => l.starId === r.starId))];
-    if (merged.length !== local.length) {
-      saveLetters(merged);
-      set({ letters: merged });
-    }
+    // 数量相同时内容也可能变（如本机未送达的信被服务端确认 -> sent），所以不能只看长度
+    saveLetters(merged);
+    set({ letters: merged });
   },
   addEcho: (starId, echoType) => {
     const next = get().letters.map((l) =>
@@ -377,6 +458,8 @@ export const useStarStore = create<StarStore>((set, get) => ({
 
   cameraTarget: null,
   setCameraTarget: (target) => set({ cameraTarget: target }),
+  flightTarget: null,
+  setFlightTarget: (target) => set({ flightTarget: target }),
 
   // 生产构建不预置假信；开发模式保留少量样例，便于无后端时调试星穹
   publicStars: (import.meta.env.DEV ? PRESET_PUBLIC_STARS : []).filter(
@@ -428,6 +511,27 @@ export const useStarStore = create<StarStore>((set, get) => ({
   },
   hasCollected: (name) => get().collections.some((k) => k.name === name),
 
+  visitedStars: initialVisited.stars,
+  visitedConstellations: initialVisited.constellations,
+  markStarVisited: (name) => {
+    if (!name || get().visitedStars.includes(name)) return;
+    const visited = {
+      stars: [...get().visitedStars, name],
+      constellations: get().visitedConstellations,
+    };
+    saveVisited(visited);
+    set({ visitedStars: visited.stars });
+  },
+  markConstellationVisited: (id) => {
+    if (!id || get().visitedConstellations.includes(id)) return;
+    const visited = {
+      stars: get().visitedStars,
+      constellations: [...get().visitedConstellations, id],
+    };
+    saveVisited(visited);
+    set({ visitedConstellations: visited.constellations });
+  },
+
   starNames: loadStarNames(),
   setName: (starId, name) => {
     const next = { ...get().starNames, [starId]: name };
@@ -461,6 +565,21 @@ export const useStarStore = create<StarStore>((set, get) => ({
     try { localStorage.setItem(CONSTELLATION_KEY, on ? '1' : ''); } catch { /* ignore */ }
     set({ showConstellations: on });
   },
+
+  viewMode: loadViewMode(),
+  setViewMode: (mode) => {
+    try { localStorage.setItem(VIEW_MODE_KEY, mode); } catch { /* ignore */ }
+    set({ viewMode: mode });
+  },
+
+  nightMode: loadNightMode(),
+  setNightMode: (on) => {
+    try { localStorage.setItem(NIGHT_KEY, on ? '1' : ''); } catch { /* ignore */ }
+    set({ nightMode: on });
+  },
+
+  skyEpoch: null,
+  setSkyEpoch: (epoch) => set({ skyEpoch: epoch }),
 
   loading: false,
   setLoading: (loading) => set({ loading }),

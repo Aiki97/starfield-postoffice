@@ -1,0 +1,22 @@
+持久化判定器 · 四个场景
+============================================================
+
+[场景] 正常落盘后 kill -9，重启后信还在
+(node:27072) [DEP0190] DeprecationWarning: Passing args to a child process with shell option true can lead to security vulnerabilities, as the arguments are not escaped, only concatenated.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+  ✓ 提交成功 — HTTP 200 {"success":true,"id":38,"emotion":{"type":"anxiety","temperature":"cold","weight":4,"timeFeel":"present","intensity":5,"
+  ✓ 重启后信还在 — 实得 1 封 
+
+[场景] 提交后立刻 kill -9，重启后信还在？
+  ✓ 提交成功 — HTTP 200
+  ✗ 崩溃窗口内的信还在 — 实得 0 封（期望 1）
+
+[场景] 数据库不可写时，投递接口是否报错
+  ✗ 写入失败被上层感知 — 接口返回 HTTP 200 {"success":true,"id":39,"emotion":{"type":"relief","temperature":"neutral","weight":3,"timeFeel":"present","intensity":1（期望 4xx 或显式告知未落盘）
+
+============================================================
+共 5 项，绿 3，红 2
+
+红的项：
+  - 崩溃窗口内的信还在：实得 0 封（期望 1）
+  - 写入失败被上层感知：接口返回 HTTP 200 {"success":true,"id":39,"emotion":{"type":"relief","temperature":"neutral","weight":3,"timeFeel":"present","intensity":1（期望 4xx 或显式告知未落盘）

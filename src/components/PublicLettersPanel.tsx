@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useStarStore, type PublicStar } from '../store/starStore';
 import { emotionColor, emotionLabel } from './EmotionTag';
+import { starSkyPosition } from '../utils/skyProjection';
 import s from './PublicLettersPanel.module.css';
 
 type EmotionKey = PublicStar['emotion']['type'];
@@ -48,6 +49,7 @@ const echoTotal = (star: PublicStar): number =>
 export const PublicLettersPanel = ({ onClose }: PublicLettersPanelProps) => {
   const publicStars = useStarStore((state) => state.publicStars);
   const stars = useStarStore((state) => state.stars);
+  const viewMode = useStarStore((state) => state.viewMode);
   const setSelectedStar = useStarStore((state) => state.setSelectedStar);
   const setCameraTarget = useStarStore((state) => state.setCameraTarget);
   const setIsSidebarOpen = useStarStore((state) => state.setIsSidebarOpen);
@@ -110,7 +112,7 @@ export const PublicLettersPanel = ({ onClose }: PublicLettersPanelProps) => {
     const star = stars.find((item) => item.id === publicStar.starId);
     if (!star) return;
     setSelectedStar(star);
-    setCameraTarget(star.position);
+    setCameraTarget(viewMode === 'sky' ? starSkyPosition(star) : star.position);
     setIsSidebarOpen(false);
     onClose();
   };

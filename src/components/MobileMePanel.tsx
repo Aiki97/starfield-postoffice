@@ -28,6 +28,7 @@ export const MobileMePanel = ({ items, onClose }: MobileMePanelProps) => {
 
   return (
     <div className={s.mePanel}>
+      <span className={s.meEyebrow}>✦ 星域概览</span>
       <div className={s.meTitle}>{domainName}</div>
       <div className={s.meSub}>我的情绪宇宙 · 数据仅存本地与云端加密</div>
 

@@ -14,6 +14,12 @@
  * - knowledge_viewed  查看星光档案（只带星名）
  * - collect_added     收藏碎片
  * - constellation_viewed 查看星座档案
+ * - constellations_on/off 星座连线开关
+ * - view_mode_sky/galaxy 真实天球 / 程序银河切换
+ * - night_mode_on/off 夜空模式切换
+ * - tonight_star_opened 从「此刻抬头」飞向推荐恒星
+ * - tonight_card_dismissed 收起「此刻抬头」
+ * - sky_time_letter 回到某封信写下时的星空
  * - capsule_created   创建时间胶囊
  * - kid_mode_on/off   儿童模式切换
  * - font_large_on/off 大字体切换
@@ -105,6 +111,9 @@ const KNOWN_EVENTS = new Set([
   'page_view', 'session_start', 'session_end', 'letter_written', 'letter_cancelled',
   'echo_sent', 'knowledge_viewed', 'collect_added', 'collect_removed', 'constellation_viewed',
   'constellations_on', 'constellations_off',
+  'view_mode_sky', 'view_mode_galaxy',
+  'night_mode_on', 'night_mode_off',
+  'tonight_star_opened', 'tonight_card_dismissed', 'sky_time_letter',
   'capsule_created', 'kid_mode_on', 'kid_mode_off', 'font_large_on', 'font_large_off',
 ]);
 

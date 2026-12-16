@@ -2,7 +2,9 @@ import { useState, useEffect, useRef } from 'react';
 import { useStarStore, type EmotionVector } from '../store/starStore';
 import { analyzeAndMatchStar } from '../utils/emotionAnalyzer';
 import { emotionReplyText } from '../utils/emotionCore';
-import { submitStar, ApiError } from '../utils/api';
+import { submitStar } from '../utils/api';
+import { decideSubmitFailure, LOCAL_ONLY_NOTICE } from '../utils/submitOutcome';
+import { deliveryForSubmit } from '../utils/deliveryState';
 import type { StarData } from '../utils/parseHYG';
 import { ShareCard } from './ShareCard';
 import { startDictation, stopDictation, isSpeechRecognitionSupported } from '../utils/speech';
@@ -10,6 +12,7 @@ import { FeedbackStrip } from './FeedbackStrip';
 import { EMOTION_LABELS, EMOTION_COLORS } from './EmotionTag';
 import { track } from '../utils/telemetry';
 import { WRITING_TEMPLATES, insertTemplateAt } from '../utils/writingTemplates';
+import { starSkyPosition } from '../utils/skyProjection';
 import s from './LetterModal.module.css';
 
 /** 光谱型 → 人的语言（结果页人性化：从"天文报表"变成"情绪回应"） */
@@ -55,7 +58,7 @@ const getWritingHint = (): string => {
 /** 六种情绪（产品规格：选择 / 识别二选一） */
 const EMOTION_ORDER: EmotionVector['type'][] = ['hope', 'loneliness', 'anxiety', 'longing', 'regret', 'relief'];
 
-export const LetterModal = () => {
+export const LetterModal = ({ onOpenChat }: { onOpenChat?: () => void }) => {
   const isOpen = useStarStore((state) => state.isLetterOpen);
   const setIsOpen = useStarStore((state) => state.setIsLetterOpen);
   const currentLetter = useStarStore((state) => state.currentLetter);
@@ -67,10 +70,13 @@ export const LetterModal = () => {
   const addLetter = useStarStore((state) => state.addLetter);
   const setSelectedStar = useStarStore((state) => state.setSelectedStar);
   const setCameraTarget = useStarStore((state) => state.setCameraTarget);
+  const viewMode = useStarStore((state) => state.viewMode);
   const setFocusStarId = useStarStore((state) => state.setFocusStarId);
   const setCameraTargetEmotion = useStarStore((state) => state.setCameraTargetEmotion);
 
   const [error, setError] = useState('');
+  /** 这封信只写进了本机（断网降级），结果页必须说清楚 */
+  const [localOnly, setLocalOnly] = useState(false);
   const [matchedStar, setMatchedStar] = useState<StarData | null>(null);
   const [matchedEmotion, setMatchedEmotion] = useState<string>('');
   const [matchedEmotionType, setMatchedEmotionType] = useState<string>('');
@@ -163,11 +169,14 @@ export const LetterModal = () => {
     if (stars.length === 0) { setError('星表还在加载中'); return; }
 
     setError('');
+    setLocalOnly(false);
     startTimeRef.current = Date.now();
     setFlightMinutes(0);
     setPhase('analyzing');
     setAnalyzing(true);
 
+    // 这次提交是否走了断网降级：落进信件的持久状态（结果页提示是一次性的）
+    let degradedToLocal = false;
     try {
       // 优先调用后端 API（情绪分析 + 恒星匹配 + SQLite 落盘）
       let emotion: EmotionVector & { reply?: string; advice?: string };
@@ -204,15 +213,19 @@ export const LetterModal = () => {
           setCrisisMessage(apiResult.crisis.message);
         }
       } catch (apiErr) {
-        // 4xx 是服务端明确拒绝（在途配额/重复投递/内容不合规），
-        // 不能降级成本地"假装寄出"——否则用户会以为已经寄到星空。
-        if (apiErr instanceof ApiError && apiErr.status >= 400 && apiErr.status < 500) {
+        // 三种失败必须分开：服务端明确拒绝 / 请求到了但没存下 / 连不上服务端。
+        // 判定收在 submitOutcome 里，那里有独立测试；组件只负责执行判定。
+        const decision = decideSubmitFailure(apiErr);
+        if (decision.action === 'stop') {
           setAnalyzing(false);
-          setError(apiErr.message);
+          setError(decision.message);
           setPhase('write');
           return;
         }
-        // 网络/5xx → 降级到本地规则引擎
+        // 连不上服务端：降级到本地规则引擎。这封信只存在本机，
+        // 结果页必须写明「尚未送达」，否则又变成假装寄出。
+        setLocalOnly(true);
+        degradedToLocal = true;
         const result = await analyzeAndMatchStar(text, stars, hint, anchorSeed);
         if (!result.star) { setError('未能找到合适的星星'); setPhase('write'); return; }
         emotion = result.emotion;
@@ -236,6 +249,8 @@ export const LetterModal = () => {
         echoes: { same: 0, understand: 0, better: 0, cheer: 0 },
         isPublic: capsuleYears === 0 && publishToSky,
         emotionId: savedEmotionId, // 修复：保存后端 emotions.id，回声上送用
+        // 一次性的结果页提示之外，投递状态要跟着信一起持久化（未知项 0003）
+        delivery: deliveryForSubmit(degradedToLocal),
         // 时间胶囊：寄给未来的自己（内容封印，到期开启）
         capsuleOpenAt: capsuleYears > 0 ? Date.now() + capsuleYears * 365 * 86400000 : undefined,
       });
@@ -263,7 +278,9 @@ export const LetterModal = () => {
 
       // 再延迟飞向星星
       flyTimerRef.current = setTimeout(() => {
-        setCameraTarget(matched.position);
+        setCameraTarget(
+          viewMode === 'sky' ? starSkyPosition(matched) : matched.position,
+        );
         setFocusStarId(matched.id);
         setCameraTargetEmotion(emotion.type); // 情绪类型用于定位偏移
       }, 2800);
@@ -307,7 +324,7 @@ export const LetterModal = () => {
     setActiveTemplate('');
     setPhase('write');
     setSelectedStar(star);
-    setCameraTarget(star.position);
+    setCameraTarget(viewMode === 'sky' ? starSkyPosition(star) : star.position);
   };
 
   const distanceLy = matchedStar ? (matchedStar.distance * 3.262).toFixed(1) : '—';
@@ -338,7 +355,7 @@ export const LetterModal = () => {
             {/* 回访上一颗星（第二封起的"回家"钩子） */}
             {letters.length > 0 && (
               <div className={s.revisit}>
-                <span>✨ 你的上一颗星还在宇宙里，等你回去看看</span>
+                <span>✦ 你的上一颗星还在宇宙里，等你回去看看</span>
                 <button className={s.revisitBtn} onClick={visitLastStar}>
                   回去看看
                 </button>
@@ -406,10 +423,10 @@ export const LetterModal = () => {
                   title={listening ? '点击停止' : '语音写信（对着麦克风说，自动转成文字）'}
                   className={`${s.micBtn} ${listening ? s.micOn : ''}`}
                 >
-                  {listening ? '⏹' : '🎤'}
+                  {listening ? '■' : '◍'}
                 </button>
               )}
-              {listening && <div className={s.listening}>🎙 正在聆听，请说话…</div>}
+              {listening && <div className={s.listening}>◉ 正在聆听，请说话…</div>}
             </div>
 
             {/* 时间胶囊：寄给未来的自己（写满 1 封后再出现，首次写信不打扰） */}
@@ -454,7 +471,7 @@ export const LetterModal = () => {
               title={capsuleYears > 0 ? '时间胶囊信不会公开' : '点击切换是否寄入公共星穹'}
             >
               {capsuleYears > 0 || !publishToSky
-                ? '🔒 仅自己可见'
+                ? '◌ 仅自己可见'
                 : '✦ 寄入公共星穹 · 途中仅自己可见'}
             </button>
             <button
@@ -502,6 +519,7 @@ export const LetterModal = () => {
               />
             </div>
             <h3 className={s.resultTitle}>这颗星星，懂你</h3>
+            {localOnly && <p className={s.localOnlyNotice}>{LOCAL_ONLY_NOTICE}</p>}
             <div className={s.resultId}>
               HYG-{matchedStar.id}
               <br />
@@ -557,10 +575,18 @@ export const LetterModal = () => {
               </button>
             </div>
 
+            {/* 对话入口：独立会话，盖在结果页之上；信件正文不传给 AI */}
+            {onOpenChat && (
+              <button className={s.chatEntry} onClick={onOpenChat}>
+                ☾ 和星星聊聊
+                <span className={s.chatEntrySub}>不会读取这封信 · 只听见你在这里说的话</span>
+              </button>
+            )}
+
             {/* 危机干预卡片（合规红线落地：自伤/抑郁关键词触发） */}
             {crisisMessage && (
               <div className={s.crisisCard}>
-                💛 {crisisMessage}
+                ◍ {crisisMessage}
               </div>
             )}
           </div>

@@ -121,10 +121,12 @@ export const loadStarsBinary = async (
       });
 
       if (cursor >= deepCount) resolve();
-      else requestAnimationFrame(processBatch);
+      // 用 setTimeout 而不是 requestAnimationFrame：后台标签页里 rAF 会被完全暂停，
+      // 暗星解析会一直卡在第一批；setTimeout 虽被节流但仍能逐步推进。
+      else setTimeout(processBatch, 0);
     };
 
-    requestAnimationFrame(processBatch);
+    setTimeout(processBatch, 0);
   });
 
   return allStars;

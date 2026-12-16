@@ -26,6 +26,7 @@ const letter = (
   echoes,
   isPublic: false,
   capsuleOpenAt,
+  delivery: 'sent',
 });
 
 describe('yearInStars：年度星轨统计', () => {

@@ -10,6 +10,7 @@ import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useStarStore } from '../store/starStore';
 import { latestPerStar } from '../utils/starGlow';
+import { projectToSky } from '../utils/skyProjection';
 
 const EMOTION_COLOR: Record<string, string> = {
   longing: '#ff9d6f',
@@ -42,10 +43,13 @@ const makeGlowTexture = (): THREE.Texture => {
 
 /** 点缀数量（少而克制，不抢主行动） */
 const GLOW_COUNT = 3;
+/** 屏幕上的辉光直径（像素）：飞近后也不会变成巨型光斑 */
+const GLOW_PX = 30;
 
 export const PublicStarGlows = () => {
   const stars = useStarStore((s) => s.stars);
   const publicStars = useStarStore((s) => s.publicStars);
+  const viewMode = useStarStore((s) => s.viewMode);
   const glowTexture = useMemo(makeGlowTexture, []);
   useEffect(() => () => { glowTexture.dispose(); }, [glowTexture]);
   const refs = useRef<(THREE.Sprite | null)[]>([]);
@@ -63,12 +67,16 @@ export const PublicStarGlows = () => {
     return positioned;
   }, [publicStars, stars]);
 
-  useFrame((_, delta) => {
+  useFrame((state, delta) => {
     phase.current += delta;
+    const cam = state.camera as THREE.PerspectiveCamera;
+    const pxPerWorld = state.size.height / (2 * Math.tan((cam.fov * Math.PI) / 360));
     refs.current.forEach((sp, i) => {
       if (!sp) return;
       const pulse = 1 + Math.sin(phase.current * 1.6 + i * 1.7) * 0.18;
-      sp.scale.setScalar(pulse * 46);
+      // 世界坐标随距离反向补偿：辉光在屏幕上始终约 GLOW_PX 像素
+      const dist = cam.position.distanceTo(sp.position);
+      sp.scale.setScalar((GLOW_PX / pxPerWorld) * dist * pulse);
     });
   });
 
@@ -76,11 +84,14 @@ export const PublicStarGlows = () => {
     <>
       {items.map(({ p, star }, i) => {
         const color = EMOTION_COLOR[p.emotion.type] || '#ffffff';
+        const position = viewMode === 'sky'
+          ? projectToSky(star.ra * 15, star.dec)
+          : star.position;
         return (
           <sprite
             key={String(p.id)}
             ref={(el) => { refs.current[i] = el; }}
-            position={[star.position[0], star.position[1], star.position[2]]}
+            position={position}
             scale={[46, 46, 1]}
           >
             <spriteMaterial

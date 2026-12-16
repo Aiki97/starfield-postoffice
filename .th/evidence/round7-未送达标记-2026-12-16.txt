@@ -1,0 +1,46 @@
+===== 判定器 verify-delivery-mark（退出码 0）
+「未送达」标记判定器
+  ✓ 决策层真值表             12 条断言全绿
+  ✓ StarLetter 有 delivery 字段 投递状态必须跟着信一起持久化
+  ✓ 读盘迁移旧数据           旧数据没有 delivery：读出时按 sent 归一化
+  ✓ 合并同长度也更新         local → sent 时长度不变，旧判断会把它吞掉
+  ✓ 服务端来信标 sent        getMyStars 映射出的信 = 服务端已收下
+  ✓ 断网降级记 local         catch 的 degrade 分支要落下标记
+  ✓ 写信用局部变量落态       不能读同一函数里 setState 之后仍是旧值的 state
+  ✓ 星图卡片取角标           星图列表要按 delivery 区分
+  ✓ 星图卡片渲染角标         local 的信要有可见的「未送达」标记
+  ✓ 详情面板也取角标         点开星星后仍认得出未送达
+  ✓ 未送达样式存在           角标要有独立可见的样式
+共 11 项，绿 11，红 0
+
+===== 全部测试（退出码 0）
+ Test Files  27 passed (27)
+      Tests  293 passed | 2 skipped (295)
+
+===== 旧判定器 verify-submit-ui（退出码 0）
+共 6 项，绿 6，红 0
+
+===== 前端构建（退出码 0）
+✓ built in 4.34s
+✅ 验证通过：所有 JS 文件中无残留 fetch( 调用
+
+===== 变异测试（手工，复原后重跑绿 11）
+变异 A：StarmapPanel.tsx 的 `const undelivered = deliveryBadge(letter.delivery);` 改成 `null` → 判定器红 1（星图卡片取角标），退出码 1；复原。
+变异 B：LetterModal.tsx 的 `deliveryForSubmit(degradedToLocal)` 改成 `deliveryForSubmit(false)` → 判定器红 1（写信用局部变量落态），退出码 1；复原。
+
+===== 改动文件 SHA256
+01cd12e7cf8044b3615f1d41f29e64255b4ae51eaf4a98f3d1bf8c31f6e57179  src/utils/deliveryState.ts
+218a3f923fd12ecf1121ea8413e5f982c0b6830ab4f6b90d7f6628e2bd8ac9d7  tests/deliveryState.test.ts
+8887b5199c43d18b1a15f3da8079031e35451d6ea65bfb47d3a8fbc967c47336  tests/deliveryStore.test.ts
+7b0c8882c0aa60cba6a178f93eb1f5a3a95fa38d92fb718d5dc52de68dd79c64  scripts/verify-delivery-mark.mjs
+b0b87d0d88443c1e60f475cc8fb1c2888031f30acd49d2d72f7b81cc765b0e4c  src/store/starStore.ts
+9d76a249c221358cfb16a6717c7ab70b5d1600b3ac5c979d5037bd5f0a36a8af  src/components/LetterModal.tsx
+ad43c2475b431fe0a42ed469f9011b1b87601fae404a96e2497c324d9b1cf05b  src/components/StarmapPanel.tsx
+9e855e554ef7a0fe661f30483b5fdff2aa4aec4d6057f304aadc1534a88ea3b4  src/components/StarPanel.tsx
+cfda69d6724240085ecd1c903ddfc81bbf0b1758725ba3c6256f8d1da0fc8516  src/App.tsx
+cb7ec319166f544f50942fe70bb54f12e910bdd94ea5380acc1e8bdf6f1b0f1a  src/App.module.css
+06ac8f750d1265b5b7a8ffb77423bf5b567687bbae33db53a6a42d937ba384e4  tests/yearInStars.test.ts
+
+===== 边界
+未启动浏览器（无 jsdom/e2e 环境）。「角标在真实浏览器中可见」只到静态接线 + 单测 + 样式存在，不含像素级校准。
+旧数据（没有 delivery 字段的信）按 sent 读：若其中有当年断网降级留下的信，无法追溯、不会显示「未送达」。这是候选 A 明示的代价。

@@ -4,31 +4,35 @@ import type { NormalizedLandmark } from '@mediapipe/tasks-vision';
 type HandLandmarker = import('@mediapipe/tasks-vision').HandLandmarker;
 type FilesetResolver = import('@mediapipe/tasks-vision').FilesetResolver;
 import { useStarStore } from '../store/starStore';
+import {
+  classifyHandGesture,
+  getPalmCenter,
+  getPinchRatio,
+  responsiveSmoothingAlpha,
+  type HandGestureName,
+} from '../utils/handGestures';
 
 // ============================================================
 // 参数（P1 优化：降采样+帧跳跃+模型复杂度）
 // ============================================================
 
-// 输入降采样至160×160（延迟降低29%，精度损失可忽略）
-const CAMERA_WIDTH = 160;
-const CAMERA_HEIGHT = 120;
+// 模型读取 480×360，预览仍只画 320×240：兼顾指尖精度与推理延迟。
+const CAMERA_WIDTH = 480;
+const CAMERA_HEIGHT = 360;
+const PREVIEW_WIDTH = 320;
+const PREVIEW_HEIGHT = 240;
 
-const MIN_PINCH_RATIO = 0.08;
-const MAX_PINCH_RATIO = 0.55;
-const SMOOTHING = 0.5;           // 缩放平滑（2026-08 优化：0.35→0.5 降低滞后感）
-
-// 手部距离缩放参数
-const HAND_SIZE_MIN = 0.08;
-const HAND_SIZE_MAX = 0.35;
-const PROXIMITY_ZOOM_WEIGHT = 0.3;
-
-// 帧跳跃策略：skip=2（每2帧处理1次，延迟更低；GPU 负载仍可接受）
-const FRAME_SKIP = 2;
+// 捏合使用相对位移缩放，避免手势刚识别时倍率突然跳到底。
+const PINCH_ZOOM_GAIN = 4.8;
+const HAND_LOST_GRACE_MS = 280;
+const GESTURE_PINCH_CONFIRM_MS = 24;
+const GESTURE_OPEN_CONFIRM_MS = 100;
+const GESTURE_RELEASE_CONFIRM_MS = 70;
 
 const GESTURE_LABELS: Record<string, string> = {
-  none: '🖐 移动旋转',
-  pinch: '🤏 捏合缩放',
-  openPalm: '✋ 张开手掌',
+  none: '◐ 移动旋转',
+  pinch: '◍ 捏合缩放',
+  openPalm: '◉ 张开手掌',
 };
 
 // ============================================================
@@ -36,7 +40,6 @@ const GESTURE_LABELS: Record<string, string> = {
 // ============================================================
 
 export const HandZoom = () => {
-  const isCameraOpen = useStarStore((s) => s.isCameraOpen);
   const setIsCameraOpen = useStarStore((s) => s.setIsCameraOpen);
   const setHandZoomLevel = useStarStore((s) => s.setHandZoomLevel);
   const handZoomLevel = useStarStore((s) => s.handZoomLevel);
@@ -53,17 +56,26 @@ export const HandZoom = () => {
   const lastVideoTime = useRef(-1);
   const streamRef = useRef<MediaStream | null>(null);
   const startedRef = useRef(false);
-  const lastGestureRef = useRef('none');
-  const debugFrameCountRef = useRef(0);
+  const lastGestureRef = useRef<HandGestureName>('none');
+  const pendingGestureRef = useRef<HandGestureName>('none');
+  const pendingGestureSinceRef = useRef(0);
+  const lastSeenAtRef = useRef(0);
+  const handConnectedRef = useRef(false);
+  const lastPoseAtRef = useRef(0);
+  const lastRawHandRef = useRef<{ x: number; y: number } | null>(null);
+  const smoothHandRef = useRef<{ x: number; y: number } | null>(null);
+  const lastRawPinchRef = useRef<number | null>(null);
+  const smoothPinchRef = useRef<number | null>(null);
+  const wasPinchingRef = useRef(false);
+  const pinchAnchorRatioRef = useRef(0);
+  const pinchAnchorZoomRef = useRef(0.5);
   const gestureToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
   const [handZoomDisabled, setHandZoomDisabled] = useState(false);
-  // 摄像头手势是否真正运行（与 store 的 isCameraOpen 解耦：
-  // TouchGestures 会置 isCameraOpen=true 以激活触摸手势，若共用该状态，
-  // “🖐 开启”按钮会被永远隐藏，手部识别将无法被开启 —— 历史静默掉线根因）
+  // 摄像头检测循环是否真正运行；停止后入口按钮仍需保持可见。
   const [camActive, setCamActive] = useState(false);
 
   // ============================================================
@@ -99,8 +111,9 @@ export const HandZoom = () => {
   // 初始化 HandLandmarker
   // ============================================================
 
-  const initLandmarker = useCallback(async () => {
-    if (landmarkerRef.current || handZoomDisabled) return;
+  const initLandmarker = useCallback(async (): Promise<boolean> => {
+    if (landmarkerRef.current) return true;
+    if (handZoomDisabled) return false;
     setLoading(true);
     setError('');
 
@@ -113,7 +126,7 @@ export const HandZoom = () => {
       setLoading(false);
       setError('手势引擎加载失败');
       setHandZoomDisabled(true);
-      return;
+      return false;
     }
     const { FilesetResolver: FR, HandLandmarker: HL } = tasksVision;
 
@@ -132,30 +145,34 @@ export const HandZoom = () => {
       'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', // 官方 CDN
     ];
 
+    const delegates: Array<'GPU' | 'CPU'> = ['GPU', 'CPU'];
     for (const wasmBase of wasmSources) {
       if (!wasmBase) continue;
       for (const modelPath of modelSources) {
         if (!modelPath) continue;
-        try {
-          setToast(`加载手势模型 (${wasmSources.indexOf(wasmBase) === 0 ? 'Vite构建' : 'CDN'})...`);
+        for (const delegate of delegates) {
+          try {
+            setToast(`加载手势模型 (${wasmSources.indexOf(wasmBase) === 0 ? '本地' : 'CDN'} · ${delegate})...`);
 
-          const vision = await FR.forVisionTasks(wasmBase);
-          const landmarker = await HL.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetPath: modelPath,
-              delegate: 'GPU',
-            },
-            runningMode: 'VIDEO',
-            numHands: 1,
-            minHandDetectionConfidence: 0.5,
-            minTrackingConfidence: 0.4,
-          });
-          landmarkerRef.current = landmarker;
-          setLoading(false);
-          setToast('');
-          return; // 成功，退出循环
-        } catch (e) {
-          // 继续尝试下一个组合
+            const vision = await FR.forVisionTasks(wasmBase);
+            const landmarker = await HL.createFromOptions(vision, {
+              baseOptions: {
+                modelAssetPath: modelPath,
+                delegate,
+              },
+              runningMode: 'VIDEO',
+              numHands: 1,
+              minHandDetectionConfidence: 0.45,
+              minHandPresenceConfidence: 0.45,
+              minTrackingConfidence: 0.5,
+            });
+            landmarkerRef.current = landmarker;
+            setLoading(false);
+            setToast('');
+            return true;
+          } catch (e) {
+            // GPU 在当前设备不可用时继续降级到 CPU。
+          }
         }
       }
     }
@@ -165,6 +182,7 @@ export const HandZoom = () => {
     setError('手势模型加载失败');
     setHandZoomDisabled(true);
     console.error('🖐 [HandZoom] 所有 WASM/模型源均加载失败 (已降级到触摸手势)');
+    return false;
   }, [handZoomDisabled]);
 
   // ============================================================
@@ -176,10 +194,16 @@ export const HandZoom = () => {
     startedRef.current = true;
 
     setToast('正在请求摄像头权限...');
+    let stream: MediaStream | null = null;
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: CAMERA_WIDTH, height: CAMERA_HEIGHT, facingMode: 'user' },
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: 'user',
+          width: { ideal: CAMERA_WIDTH },
+          height: { ideal: CAMERA_HEIGHT },
+          frameRate: { ideal: 30, max: 30 },
+        },
       });
       streamRef.current = stream;
 
@@ -188,6 +212,9 @@ export const HandZoom = () => {
       if (!video) {
         console.error('🖐 [HandZoom] videoRef 为 null！');
         setError('视频元素未就绪');
+        stream.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        startedRef.current = false;
         return;
       }
 
@@ -195,12 +222,28 @@ export const HandZoom = () => {
 
       await video.play();
 
-      await initLandmarker();
+      const ready = await initLandmarker();
+      if (!ready) {
+        stream.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        video.srcObject = null;
+        startedRef.current = false;
+        return;
+      }
 
+      setHandDetected(false);
+      setHandGesture('none');
       setIsCameraOpen(true);
       setCamActive(true);
       setToast('');
     } catch (e) {
+      if (stream) {
+        stream.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        if (videoRef.current?.srcObject === stream) {
+          videoRef.current.srcObject = null;
+        }
+      }
       startedRef.current = false;
       if (!handZoomDisabled) {
         setError('无法访问摄像头，请检查权限设置');
@@ -208,7 +251,13 @@ export const HandZoom = () => {
       }
       console.error('🖐 [HandZoom] 摄像头开启失败:', e);
     }
-  }, [initLandmarker, setIsCameraOpen, handZoomDisabled]);
+  }, [
+    initLandmarker,
+    setHandDetected,
+    setHandGesture,
+    setIsCameraOpen,
+    handZoomDisabled,
+  ]);
 
   // ============================================================
   // 关闭摄像头
@@ -228,88 +277,27 @@ export const HandZoom = () => {
     }
     setIsCameraOpen(false);
     setHandDetected(false);
+    setHandGesture('none');
     setHandZoomLevel(0.5);
     setCamActive(false);
     startedRef.current = false;
-  }, [setIsCameraOpen, setHandDetected, setHandZoomLevel]);
-
-  // ============================================================
-  // 捏合距离计算
-  // ============================================================
-
-  const calcPinchDistance = (landmarks: NormalizedLandmark[]): number => {
-    const thumb = landmarks[4];
-    const index = landmarks[8];
-    const wrist = landmarks[0];
-    const midMcp = landmarks[9];
-
-    const pinchDist = Math.sqrt(
-      (thumb.x - index.x) ** 2 + (thumb.y - index.y) ** 2,
-    );
-    const handSize = Math.sqrt(
-      (wrist.x - midMcp.x) ** 2 + (wrist.y - midMcp.y) ** 2,
-    );
-
-    return handSize > 0 ? pinchDist / handSize : 0;
-  };
-
-  /** 计算手部大小（用于距离缩放：手越近越大→缩放越近） */
-  const calcHandSize = (landmarks: NormalizedLandmark[]): number => {
-    const wrist = landmarks[0];
-    const midMcp = landmarks[9];
-    return Math.sqrt(
-      (wrist.x - midMcp.x) ** 2 + (wrist.y - midMcp.y) ** 2,
-    );
-  };
-
-  // ============================================================
-  // 手指伸展状态判断
-  // ============================================================
-
-  /** 判断一根手指是否伸展（指尖到MCP距离 > PIP到MCP距离 * 1.25） */
-  const isFingerExtended = (
-    lm: NormalizedLandmark[],
-    tipIdx: number,
-    pipIdx: number,
-    mcpIdx: number,
-  ): boolean => {
-    const tip = lm[tipIdx];
-    const pip = lm[pipIdx];
-    const mcp = lm[mcpIdx];
-    const tipDist = Math.sqrt((tip.x - mcp.x) ** 2 + (tip.y - mcp.y) ** 2);
-    const pipDist = Math.sqrt((pip.x - mcp.x) ** 2 + (pip.y - mcp.y) ** 2);
-    // 伸展时指尖比 PIP 离 MCP 远得多，弯曲时两者距离相近
-    return pipDist > 0.005 && tipDist / pipDist > 1.25;
-  };
-
-  /** 分类手势：更精准区分捏合与张开手掌 */
-  const classifyGesture = (lm: NormalizedLandmark[]): string => {
-    const pinchRatio = calcPinchDistance(lm);
-
-    // 各手指独立判断
-    const thumbExtended = isFingerExtended(lm, 4, 3, 2);
-    const indexExtended = isFingerExtended(lm, 8, 6, 5);
-    const middleExtended = isFingerExtended(lm, 12, 10, 9);
-    const ringExtended = isFingerExtended(lm, 16, 14, 13);
-    const pinkyExtended = isFingerExtended(lm, 20, 18, 17);
-
-    const extendedCount = [thumbExtended, indexExtended, middleExtended, ringExtended, pinkyExtended].filter(Boolean).length;
-
-    // 调试日志
-    debugFrameCountRef.current++;
-    if (debugFrameCountRef.current % 60 === 0) {
+    handConnectedRef.current = false;
+    lastSeenAtRef.current = 0;
+    lastPoseAtRef.current = 0;
+    lastRawHandRef.current = null;
+    smoothHandRef.current = null;
+    lastRawPinchRef.current = null;
+    smoothPinchRef.current = null;
+    pendingGestureSinceRef.current = 0;
+    lastGestureRef.current = 'none';
+    wasPinchingRef.current = false;
+    lastVideoTime.current = -1;
+    if (gestureToastTimerRef.current) {
+      clearTimeout(gestureToastTimerRef.current);
+      gestureToastTimerRef.current = null;
     }
-
-    // 捏合：拇指-食指距离近 + 食指伸展 + 中/无名/小指弯曲
-    const isPinch = pinchRatio < 0.18 && indexExtended && !middleExtended && !ringExtended && !pinkyExtended;
-
-    // 张开手掌：4+ 手指伸展 + 拇指-食指不近（排除捏合）
-    const isOpenPalm = extendedCount >= 4 && pinchRatio >= 0.20;
-
-    if (isPinch) return 'pinch';
-    if (isOpenPalm) return 'openPalm';
-    return 'none';
-  };
+    setToast('');
+  }, [setIsCameraOpen, setHandDetected, setHandGesture, setHandZoomLevel]);
 
   /** 绘制手部骨架到 canvas */
   const drawHandLandmarks = (
@@ -327,6 +315,20 @@ export const HandZoom = () => {
       ctx.arc(x, y, 3, 0, Math.PI * 2);
       ctx.fill();
     }
+
+    // 掌心中心是旋转控制的基准点，用准星让用户能直观看到“手停在哪里”。
+    const palm = getPalmCenter(lm);
+    const palmX = (1 - palm.x) * w;
+    const palmY = palm.y * h;
+    ctx.strokeStyle = 'rgba(130, 220, 255, 0.9)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(palmX, palmY, 7, 0, Math.PI * 2);
+    ctx.moveTo(palmX - 11, palmY);
+    ctx.lineTo(palmX + 11, palmY);
+    ctx.moveTo(palmX, palmY - 11);
+    ctx.lineTo(palmX, palmY + 11);
+    ctx.stroke();
 
     // 拇指尖 + 食指尖 高亮+连线
     const thumbX = (1 - lm[4].x) * w;
@@ -375,17 +377,11 @@ export const HandZoom = () => {
       return;
     }
 
-    // P1优化：帧跳跃（每 FRAME_SKIP 帧处理1次，大幅降低GPU负载）
-    const frameCount = debugFrameCountRef.current;
-    debugFrameCountRef.current++;
-    const shouldDetect = frameCount % FRAME_SKIP === 0;
-
     if (video.currentTime !== lastVideoTime.current) {
       lastVideoTime.current = video.currentTime;
 
       try {
-        // P1优化：帧跳跃 - 仅每 FRAME_SKIP 帧执行手势检测
-        const results = shouldDetect ? landmarker.detectForVideo(video, performance.now()) : null;
+        const results = landmarker.detectForVideo(video, performance.now());
 
         // 绘制视频帧（镜像）- 每帧都绘制以保持视觉流畅
         ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -394,8 +390,12 @@ export const HandZoom = () => {
         ctx.drawImage(video, -canvas.width, 0, canvas.width, canvas.height);
         ctx.restore();
 
+        const now = performance.now();
         if (results && results.landmarks && results.landmarks.length > 0) {
-          if (!useStarStore.getState().handDetected) {
+          lastSeenAtRef.current = now;
+
+          if (!handConnectedRef.current) {
+            handConnectedRef.current = true;
             setToast('🖐 手势已连接 · 移动旋转 / 捏合缩放');
             if (gestureToastTimerRef.current) clearTimeout(gestureToastTimerRef.current);
             gestureToastTimerRef.current = setTimeout(() => setToast(''), 2500);
@@ -403,9 +403,33 @@ export const HandZoom = () => {
           setHandDetected(true);
           const lm = results.landmarks[0];
 
-          // ---- 手势分类 ----
-          const gesture = classifyGesture(lm);
-          const store = useStarStore.getState();
+          // ---- 手势分类（按时间确认，不依赖设备帧率） ----
+          const rawGesture = classifyHandGesture(lm, lastGestureRef.current);
+          let gesture = lastGestureRef.current;
+
+          if (rawGesture === lastGestureRef.current) {
+            pendingGestureRef.current = 'none';
+            pendingGestureSinceRef.current = 0;
+            gesture = rawGesture;
+          } else {
+            if (rawGesture !== pendingGestureRef.current) {
+              pendingGestureRef.current = rawGesture;
+              pendingGestureSinceRef.current = now;
+            }
+
+            const confirmMs =
+              rawGesture === 'pinch'
+                ? GESTURE_PINCH_CONFIRM_MS
+                : rawGesture === 'openPalm'
+                  ? GESTURE_OPEN_CONFIRM_MS
+                  : GESTURE_RELEASE_CONFIRM_MS;
+
+            if (now - pendingGestureSinceRef.current >= confirmMs) {
+              gesture = rawGesture;
+              pendingGestureRef.current = 'none';
+              pendingGestureSinceRef.current = 0;
+            }
+          }
 
           // 手势变化：主屏明确反馈当前手势（界定交互状态）
           if (gesture !== lastGestureRef.current) {
@@ -419,61 +443,107 @@ export const HandZoom = () => {
             }
           }
 
-          // ---- 手部位置追踪（用于位置驱动旋转） ----
-          const wrist = lm[0];
-          const rawX = 1 - wrist.x;
-          const rawY = wrist.y;
-          const prevPos = useStarStore.getState();
-          // 2026-08 优化：平滑系数 0.3→0.55，跟踪更跟手
-          const smoothX = prevPos.handPositionX + (rawX - prevPos.handPositionX) * 0.55;
-          const smoothY = prevPos.handPositionY + (rawY - prevPos.handPositionY) * 0.55;
-          setHandPosition(smoothX, smoothY);
+          // ---- 掌心位置追踪：快速移动高响应，静止时抑制抖动 ----
+          const palm = getPalmCenter(lm);
+          const rawHand = { x: 1 - palm.x, y: palm.y };
+          const elapsedMs =
+            lastPoseAtRef.current === 0 ? 0 : now - lastPoseAtRef.current;
 
-          // ---- 手部距离缩放 ----
-          const handSize = calcHandSize(lm);
-          const proximityZoom = Math.max(0, Math.min(1,
-            (handSize - HAND_SIZE_MIN) / (HAND_SIZE_MAX - HAND_SIZE_MIN)
-          ));
+          if (!smoothHandRef.current || !lastRawHandRef.current || elapsedMs > 220) {
+            smoothHandRef.current = rawHand;
+          } else {
+            const movement = Math.hypot(
+              rawHand.x - lastRawHandRef.current.x,
+              rawHand.y - lastRawHandRef.current.y,
+            );
+            const alpha = responsiveSmoothingAlpha(movement, elapsedMs);
+            smoothHandRef.current = {
+              x: smoothHandRef.current.x + (rawHand.x - smoothHandRef.current.x) * alpha,
+              y: smoothHandRef.current.y + (rawHand.y - smoothHandRef.current.y) * alpha,
+            };
+          }
+
+          setHandPosition(smoothHandRef.current.x, smoothHandRef.current.y);
+          lastRawHandRef.current = rawHand;
+
+          // ---- 捏合比例也做自适应滤波：慢动作精细，快动作不拖尾 ----
+          const rawPinch = getPinchRatio(lm);
+          if (
+            smoothPinchRef.current === null ||
+            lastRawPinchRef.current === null ||
+            elapsedMs > 220
+          ) {
+            smoothPinchRef.current = rawPinch;
+          } else {
+            const pinchMovement = Math.abs(rawPinch - lastRawPinchRef.current);
+            const alpha = responsiveSmoothingAlpha(pinchMovement, elapsedMs, 0.4, 0.94);
+            smoothPinchRef.current += (rawPinch - smoothPinchRef.current) * alpha;
+          }
+          lastRawPinchRef.current = rawPinch;
+          lastPoseAtRef.current = now;
 
           // ---- 绘制 ----
-          drawHandLandmarks(ctx, lm, canvas.width, canvas.height);
+          drawHandLandmarks(
+            ctx,
+            lm,
+            PREVIEW_WIDTH,
+            PREVIEW_HEIGHT,
+          );
 
-          // ---- 捏合缩放 + 距离缩放混合 ----
+          // ---- 相对捏合缩放：保留进入手势时的基准，不会突然缩放到底 ----
           if (gesture === 'pinch') {
-            const pinchRatio = calcPinchDistance(lm);
-            const pinchNormalized = Math.max(
+            const store = useStarStore.getState();
+            if (!wasPinchingRef.current) {
+              pinchAnchorRatioRef.current = smoothPinchRef.current;
+              pinchAnchorZoomRef.current = store.handZoomLevel;
+              wasPinchingRef.current = true;
+            }
+
+            const pinchDelta =
+              (smoothPinchRef.current - pinchAnchorRatioRef.current) *
+              PINCH_ZOOM_GAIN;
+            const nextZoom = Math.max(
               0,
-              Math.min(1, (pinchRatio - MIN_PINCH_RATIO) / (MAX_PINCH_RATIO - MIN_PINCH_RATIO)),
+              Math.min(1, pinchAnchorZoomRef.current + pinchDelta),
             );
-            const blended = pinchNormalized * (1 - PROXIMITY_ZOOM_WEIGHT) + proximityZoom * PROXIMITY_ZOOM_WEIGHT;
-            const current = store.handZoomLevel;
-            const smoothed = current + (blended - current) * SMOOTHING;
-            setHandZoomLevel(smoothed);
+            setHandZoomLevel(nextZoom);
           } else {
-            // 非捏合手势 → 缓慢回到默认缩放（但保留距离影响）
-            const current = store.handZoomLevel;
-            const target = 0.5 * (1 - PROXIMITY_ZOOM_WEIGHT) + proximityZoom * PROXIMITY_ZOOM_WEIGHT;
-            const smoothed = current + (target - current) * 0.05;
-            setHandZoomLevel(smoothed);
+            wasPinchingRef.current = false;
           }
-        } else if (useStarStore.getState().handDetected) {
-          // 手刚丢失：明确提示（避免用户以为手势仍生效——"界定"）
+        } else if (
+          lastSeenAtRef.current > 0 &&
+          now - lastSeenAtRef.current >= HAND_LOST_GRACE_MS
+        ) {
+          // 允许短暂漏检，避免一帧没认出就中断旋转或闪出“手势断开”。
+          lastSeenAtRef.current = 0;
+          handConnectedRef.current = false;
+          lastPoseAtRef.current = 0;
+          lastRawHandRef.current = null;
+          smoothHandRef.current = null;
+          lastRawPinchRef.current = null;
+          smoothPinchRef.current = null;
+          pendingGestureRef.current = 'none';
+          pendingGestureSinceRef.current = 0;
+          wasPinchingRef.current = false;
           setHandDetected(false);
           setHandGesture('none');
           lastGestureRef.current = 'none';
           setToast('手势已断开 · 可用触摸或鼠标操作');
           if (gestureToastTimerRef.current) clearTimeout(gestureToastTimerRef.current);
           gestureToastTimerRef.current = setTimeout(() => setToast(''), 2000);
-          const current = useStarStore.getState().handZoomLevel;
-          const smoothed = current + (0.5 - current) * 0.05;
-          setHandZoomLevel(smoothed);
         }
       } catch (e) {
+        // 单帧推理失败不应终止持续检测，下一帧会继续尝试。
       }
     }
 
     animFrameRef.current = requestAnimationFrame(detectLoop);
-  }, [setHandZoomLevel, setHandDetected]);
+  }, [
+    setHandDetected,
+    setHandGesture,
+    setHandPosition,
+    setHandZoomLevel,
+  ]);
 
   // ============================================================
   // 启动 / 停止检测循环
@@ -608,8 +678,8 @@ export const HandZoom = () => {
           <canvas
             ref={canvasRef}
             className="hand-zoom-canvas"
-            width={CAMERA_WIDTH}
-            height={CAMERA_HEIGHT}
+            width={PREVIEW_WIDTH}
+            height={PREVIEW_HEIGHT}
             style={{
               width: '100%',
               height: '100%',
@@ -684,12 +754,12 @@ export const HandZoom = () => {
             }}
           >
             {!handDetected
-              ? '🫥 等待手势'
+              ? '◌ 等待手势'
               : handGesture === 'pinch'
-                ? '🤏 捏合缩放'
+                ? '◍ 捏合缩放'
                 : handGesture === 'openPalm'
-                  ? '✋ 张开=退出'
-                  : '🖐 移动旋转'}
+                  ? '◉ 张开=退出'
+                  : '◐ 移动旋转'}
           </div>
 
           {/* 手势提示 */}
@@ -757,7 +827,7 @@ export const HandZoom = () => {
               backdropFilter: 'blur(4px)',
             }}
           >
-            📸
+            ◫
           </button>
         </div>
       )}
@@ -774,29 +844,29 @@ export const HandZoom = () => {
             width: '44px',
             height: '44px',
             borderRadius: '14px',
-            border: '1px solid rgba(100, 140, 200, 0.3)',
-            background: 'rgba(10, 16, 32, 0.75)',
-            color: '#8ea4c4',
-            fontSize: '20px',
+            border: '1px solid rgba(188, 202, 244, 0.26)',
+            background: 'rgba(8, 10, 19, 0.72)',
+            color: '#a6adc6',
+            fontSize: '17px',
             cursor: 'pointer',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            backdropFilter: 'blur(12px)',
+            backdropFilter: 'blur(26px) saturate(135%)',
             zIndex: 55,
             transition: 'all 0.3s',
-            boxShadow: '0 4px 20px rgba(0,0,0,0.4)',
+            boxShadow: '0 12px 40px rgba(0,0,0,0.45)',
           }}
           onMouseEnter={(e) => {
-            e.currentTarget.style.borderColor = 'rgba(130, 200, 255, 0.5)';
-            e.currentTarget.style.color = '#c8d8ec';
+            e.currentTarget.style.borderColor = 'rgba(188, 202, 244, 0.5)';
+            e.currentTarget.style.color = '#eef0f8';
           }}
           onMouseLeave={(e) => {
-            e.currentTarget.style.borderColor = 'rgba(100, 140, 200, 0.3)';
-            e.currentTarget.style.color = '#8ea4c4';
+            e.currentTarget.style.borderColor = 'rgba(188, 202, 244, 0.26)';
+            e.currentTarget.style.color = '#a6adc6';
           }}
         >
-          🖐
+          ◎
         </button>
       )}
     </>

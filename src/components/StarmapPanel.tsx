@@ -4,10 +4,12 @@
  */
 import { useState } from 'react';
 import { useStarStore, ECHO_LABELS, type EchoType } from '../store/starStore';
+import { starSkyPosition } from '../utils/skyProjection';
 import { MoodNote } from './MoodNote';
 import { YearInStars } from './YearInStars';
 import { EmotionTag } from './EmotionTag';
 import { speak, isSpeechSynthesisSupported } from '../utils/speech';
+import { deliveryBadge } from '../utils/deliveryState';
 import s from '../App.module.css';
 
 const TEMP_LABELS: Record<string, string> = {
@@ -32,6 +34,7 @@ interface StarmapPanelProps {
 
 export const StarmapPanel = ({ variant = 'panel', onClose }: StarmapPanelProps) => {
   const letters = useStarStore((st) => st.letters);
+  const viewMode = useStarStore((st) => st.viewMode);
   const domainName = useStarStore((st) => st.domainName);
   const setDomainName = useStarStore((st) => st.setDomainName);
   const setIsSidebarOpen = useStarStore((st) => st.setIsSidebarOpen);
@@ -46,7 +49,7 @@ export const StarmapPanel = ({ variant = 'panel', onClose }: StarmapPanelProps) 
     const star = useStarStore.getState().stars.find((x) => x.id === starId);
     if (!star) return;
     setSelectedStar(star);
-    setCameraTarget(star.position);
+    setCameraTarget(viewMode === 'sky' ? starSkyPosition(star) : star.position);
     if (variant === 'page') {
       // 手机端星图是全屏页，必须真正关闭才能看到飞过去的星
       setIsSidebarOpen(false);
@@ -64,28 +67,29 @@ export const StarmapPanel = ({ variant = 'panel', onClose }: StarmapPanelProps) 
   return (
     <aside className={s.starmapPanel}>
       <div className={s.panelHead}>
-        {domainEditing ? (
-          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flex: 1 }}>
-            <input
-              className={s.spInput}
-              value={domainInput}
-              onChange={(e) => setDomainInput(e.target.value)}
-              maxLength={16}
-              autoFocus
-              placeholder="星域名称"
-            />
-            <button
-              className={s.spMiniBtn}
-              onClick={() => {
-                if (domainInput.trim()) setDomainName(domainInput.trim());
-                setDomainEditing(false);
-              }}
-            >
-              保存
-            </button>
-          </div>
-        ) : (
-          <>
+        <div className={s.panelHeadMain}>
+          <span className={s.panelEyebrow}>✦ 03 / 我的星图</span>
+          {domainEditing ? (
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input
+                className={s.spInput}
+                value={domainInput}
+                onChange={(e) => setDomainInput(e.target.value)}
+                maxLength={16}
+                autoFocus
+                placeholder="星域名称"
+              />
+              <button
+                className={s.spMiniBtn}
+                onClick={() => {
+                  if (domainInput.trim()) setDomainName(domainInput.trim());
+                  setDomainEditing(false);
+                }}
+              >
+                保存
+              </button>
+            </div>
+          ) : (
             <span
               className={s.panelTitle}
               style={{ cursor: 'pointer' }}
@@ -97,11 +101,13 @@ export const StarmapPanel = ({ variant = 'panel', onClose }: StarmapPanelProps) 
             >
               {domainName}
             </span>
-            <span className={s.panelCount}>{letters.length} 颗</span>
-            <button className={s.panelClose} onClick={close} title="收起星图">
-              ✕
-            </button>
-          </>
+          )}
+        </div>
+        {!domainEditing && <span className={s.panelCount}>{letters.length} 颗</span>}
+        {!domainEditing && (
+          <button className={s.panelClose} onClick={close} title="收起星图">
+            ✕
+          </button>
         )}
       </div>
 
@@ -121,8 +127,8 @@ export const StarmapPanel = ({ variant = 'panel', onClose }: StarmapPanelProps) 
               style={{
                 fontSize: 11,
                 color: filter === f.key ? 'var(--gold-bright)' : 'var(--text-2)',
-                border: `1px solid ${filter === f.key ? 'rgba(246,201,118,0.45)' : 'var(--line)'}`,
-                background: filter === f.key ? 'var(--gold-dim)' : 'rgba(0,0,0,0.25)',
+                border: `1px solid ${filter === f.key ? 'rgba(207,224,255,0.45)' : 'var(--line)'}`,
+                background: filter === f.key ? 'var(--gold-dim)' : 'rgba(255,255,255,0.02)',
                 borderRadius: 999,
                 padding: '4px 12px',
                 cursor: 'pointer',
@@ -147,6 +153,7 @@ export const StarmapPanel = ({ variant = 'panel', onClose }: StarmapPanelProps) 
         ) : (
           visible.map((letter) => {
             const sealed = letter.capsuleOpenAt && Date.now() < letter.capsuleOpenAt;
+            const undelivered = deliveryBadge(letter.delivery);
             return (
               <button
                 key={letter.starId}
@@ -174,12 +181,17 @@ export const StarmapPanel = ({ variant = 'panel', onClose }: StarmapPanelProps) 
                 />
                 <span className={s.txt}>
                   <span className={s.snip}>
-                    {sealed ? '🔒 这封信寄给未来的自己，封印中' : letter.content}
+                    {sealed ? '◌ 这封信寄给未来的自己，封印中' : letter.content}
                   </span>
                   <span className={s.meta}>
                     <EmotionTag type={letter.emotion.type} size="sm" />
                     {' '}HYG-{letter.starId} · {TEMP_LABELS[letter.emotion.temperature]} ·{' '}
                     {new Date(letter.createdAt).toLocaleDateString('zh-CN')}
+                    {undelivered && (
+                      <span className={s.undelivered} title="这封信只存在本机，尚未送达星空">
+                        {undelivered}
+                      </span>
+                    )}
                     {sealed && (
                       <span className={s.capsule}>
                         {' '}⏳ {Math.max(0, Math.ceil((letter.capsuleOpenAt! - Date.now()) / 86400000))} 天后开启
@@ -207,7 +219,7 @@ export const StarmapPanel = ({ variant = 'panel', onClose }: StarmapPanelProps) 
                     }}
                     title="朗读这封信"
                   >
-                    🔊
+                    ◍
                   </span>
                 )}
               </button>

@@ -8,9 +8,9 @@
   margin: 10px 6px 8px;
   padding: 12px;
   border-radius: var(--r-md);
-  border: 1px solid rgba(246, 201, 118, 0.2);
+  border: 1px solid rgba(207, 224, 255, 0.2);
   background:
-    linear-gradient(155deg, rgba(246, 201, 118, 0.08), rgba(94, 140, 255, 0.05) 55%, rgba(20, 27, 56, 0.28));
+    linear-gradient(155deg, rgba(207, 224, 255, 0.08), rgba(126, 162, 255, 0.05) 55%, rgba(14, 18, 32, 0.28));
   overflow: hidden;
   animation: sp-fade-in 0.4s var(--ease-out);
 }
@@ -22,7 +22,7 @@
   width: 132px;
   height: 132px;
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(246, 201, 118, 0.12) 0%, transparent 68%);
+  background: radial-gradient(circle, rgba(207, 224, 255, 0.12) 0%, transparent 68%);
   pointer-events: none;
 }
 
@@ -125,12 +125,12 @@
   width: 100%;
   min-height: 1px;
   border-radius: 2px 2px 0 0;
-  background: rgba(246, 201, 118, 0.38);
+  background: rgba(207, 224, 255, 0.38);
   transition: height 0.4s var(--ease-out);
 }
 .barNow {
   background: var(--gold);
-  box-shadow: 0 0 7px rgba(246, 201, 118, 0.45);
+  box-shadow: 0 0 7px rgba(207, 224, 255, 0.45);
 }
 .monthLabel {
   font-family: var(--mono);
@@ -150,7 +150,7 @@
   width: 100%;
   margin-top: 10px;
   padding: 6px 0;
-  border: 1px solid rgba(246, 201, 118, 0.3);
+  border: 1px solid rgba(207, 224, 255, 0.3);
   border-radius: var(--r-full);
   background: var(--gold-dim);
   color: var(--gold-bright);
@@ -161,8 +161,8 @@
   transition: background var(--dur-fast), border-color var(--dur-fast), opacity var(--dur-fast);
 }
 .revisitBtn:hover:not(:disabled) {
-  background: rgba(246, 201, 118, 0.2);
-  border-color: rgba(246, 201, 118, 0.5);
+  background: rgba(207, 224, 255, 0.2);
+  border-color: rgba(207, 224, 255, 0.5);
 }
 .revisitBtn:disabled {
   opacity: 0.45;

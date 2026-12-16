@@ -54,3 +54,32 @@ html.font-large .gestureGuide {
   0%, 100% { box-shadow: 0 0 0 0 rgba(255, 80, 80, 0.5); }
   50% { box-shadow: 0 0 0 10px rgba(255, 80, 80, 0); }
 }
+
+/* 星图雾斑：发现点的入口。只表示「那里有东西」，不带名字、不带说明。 */
+.fog-spot {
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+  background: radial-gradient(
+    circle,
+    rgba(198, 232, 255, 0.30) 0%,
+    rgba(150, 205, 255, 0.14) 45%,
+    rgba(120, 180, 255, 0) 72%
+  );
+  transition: background 240ms ease, transform 240ms ease;
+}
+
+.fog-spot:hover,
+.fog-spot:focus-visible {
+  background: radial-gradient(
+    circle,
+    rgba(214, 240, 255, 0.48) 0%,
+    rgba(160, 215, 255, 0.22) 45%,
+    rgba(120, 180, 255, 0) 72%
+  );
+  transform: scale(1.06);
+  outline: none;
+}

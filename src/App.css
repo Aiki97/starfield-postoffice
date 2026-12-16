@@ -16,7 +16,7 @@ body {
   margin: 0;
   padding: 0;
   overflow: hidden;
-  background: #000000;
+  background: #000206;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -25,4 +25,73 @@ body {
   padding-bottom: env(safe-area-inset-bottom, 0px);
   padding-left: env(safe-area-inset-left, 0px);
   padding-right: env(safe-area-inset-right, 0px);
+}
+
+
+/* 星图雾斑：发现点的入口。只表示「那里有东西」，不带名字、不带说明。 */
+.fog-spot {
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+  background: radial-gradient(
+    circle,
+    rgba(198, 232, 255, 0.30) 0%,
+    rgba(150, 205, 255, 0.14) 45%,
+    rgba(120, 180, 255, 0) 72%
+  );
+  transition: background 240ms ease, transform 240ms ease;
+}
+
+.fog-spot:hover,
+.fog-spot:focus-visible {
+  background: radial-gradient(
+    circle,
+    rgba(214, 240, 255, 0.48) 0%,
+    rgba(160, 215, 255, 0.22) 45%,
+    rgba(120, 180, 255, 0) 72%
+  );
+  transform: scale(1.06);
+  outline: none;
+}
+
+/* 雾罗盘：未发现站点的入口，与视角无关，因此一定可见。 */
+.fog-compass {
+  position: fixed;
+  right: 26px;
+  bottom: 104px;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.fog-dot {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+  background: radial-gradient(
+    circle,
+    rgba(200, 234, 255, 0.55) 0%,
+    rgba(150, 205, 255, 0.20) 55%,
+    rgba(120, 180, 255, 0) 78%
+  );
+  transition: transform 200ms ease, background 200ms ease;
+}
+
+.fog-dot:hover,
+.fog-dot:focus-visible {
+  transform: scale(1.35);
+  background: radial-gradient(
+    circle,
+    rgba(224, 246, 255, 0.85) 0%,
+    rgba(160, 215, 255, 0.35) 55%,
+    rgba(120, 180, 255, 0) 78%
+  );
+  outline: none;
 }

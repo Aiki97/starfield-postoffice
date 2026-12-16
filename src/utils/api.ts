@@ -8,6 +8,7 @@
 import type { EmotionVector } from '../store/starStore';
 import { xhrFetch } from './fetchWrapper';
 import type { Phq9Level } from './phq9';
+import type { ResonanceResult } from './resonanceLinks';
 
 // 开发环境走 Vite proxy → localhost:3001，生产同域 /api；
 // 纯前端托管（灵光闪应用）时用 VITE_API_BASE 指向已部署后端，让人测数据真实入库
@@ -206,9 +207,12 @@ export const submitStar = async (
   return res.json();
 };
 
-/** 获取公开星穹 */
+/** 获取公开星穹（带上本人 id，服务端会过滤掉自己举报过的信） */
 export const getPublicStars = async (): Promise<PublicStarItem[]> => {
-  const res = await xhrFetch(`${API_BASE}/public-stars`, { retry: true });
+  const res = await xhrFetch(
+    `${API_BASE}/public-stars?userId=${encodeURIComponent(getUserId())}`,
+    { retry: true },
+  );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 };
@@ -322,6 +326,40 @@ export const getMyPhq9 = async (): Promise<Phq9HistoryItem[]> => {
   }
 };
 
+// ============================================================
+// 线上智能咨询对话（服务端自动注入 PHQ-9 / 情绪趋势，不读取信件正文）
+// ============================================================
+
+export interface ConsultMsg {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface ConsultResult {
+  reply: string;
+  advice?: string;
+  crisis?: boolean;
+  crisisMessage?: string;
+  ok: boolean;
+}
+
+/** 发送一条咨询消息（只向上传递对话内容，信件正文不参与） */
+export const sendConsultMessage = async (
+  message: string,
+  history: ConsultMsg[] = [],
+): Promise<ConsultResult> => {
+  const res = await xhrFetch(`${API_BASE}/consult`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ userId: getUserId(), message, history }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    throw new Error(err.error || '咨询失败');
+  }
+  return res.json();
+};
+
 /** 真人反馈：写完信前/后的感受（1-10）+ 可选一句话（匿名聚合，用于验证"被读懂"的疗愈效果） */
 export const submitFeedback = async (
   moodBefore: number,
@@ -337,5 +375,26 @@ export const submitFeedback = async (
     return res.ok;
   } catch {
     return false;
+  }
+};
+
+/**
+ * 共鸣星链：服务端按「情绪同频 + 天球相邻 + 时间衰减」聚合，
+ * 只返回匿名星锚与聚合颜色，不含用户 id、信件 id、正文。
+ */
+export const getResonanceLinks = async (): Promise<ResonanceResult> => {
+  const empty: ResonanceResult = {
+    links: [],
+    windowHours: 0,
+    sampleCount: 0,
+    suppressedCount: 0,
+    policyVersion: 1,
+  };
+  try {
+    const res = await xhrFetch(`${API_BASE}/resonance-links`, { retry: true });
+    if (!res.ok) return empty;
+    return res.json();
+  } catch {
+    return empty;
   }
 };

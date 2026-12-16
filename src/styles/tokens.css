@@ -6,30 +6,30 @@
 
 :root {
   /* ---- 色彩：基底 ---- */
-  --bg-void: #03050d;        /* 深空：页面最底层 */
-  --bg-deep: #070b1a;        /* 星幕：面板与卡片底色 */
-  --bg-panel: rgba(13, 18, 40, 0.78);   /* 玻璃态面板 */
-  --bg-card: rgba(20, 27, 56, 0.55);    /* 卡片 */
-  --bg-input: rgba(0, 0, 0, 0.35);      /* 输入区 */
+  --bg-void: #000206;        /* 深空：页面最底层 */
+  --bg-deep: #080a13;        /* 星幕：面板与卡片底色 */
+  --bg-panel: rgba(8, 10, 19, 0.62);    /* 玻璃态面板 */
+  --bg-card: rgba(14, 18, 32, 0.55);    /* 卡片 */
+  --bg-input: rgba(0, 0, 0, 0.30);      /* 输入区 */
 
-  /* ---- 色彩：强调 ---- */
-  --gold: #f6c976;           /* 星光金：主行动色 */
-  --gold-bright: #ffd9a0;    /* 亮金：悬停/高亮 */
-  --gold-dim: rgba(246, 201, 118, 0.12);
-  --gold-glow: rgba(246, 201, 118, 0.35);
-  --violet: #8b7cf6;         /* 星云紫：AI / 时间胶囊 */
-  --violet-dim: rgba(139, 124, 246, 0.12);
-  --blue: #5e8cff;           /* 银河蓝：链接 / 信息 / 公开 */
-  --blue-dim: rgba(94, 140, 255, 0.12);
+  /* ---- 色彩：强调（设计稿穹顶方向：冷白星光）---- */
+  --gold: #cfe0ff;           /* 冷白：主行动色 */
+  --gold-bright: #eaf2ff;    /* 更亮的冷白：悬停/高亮 */
+  --gold-dim: rgba(207, 224, 255, 0.10);
+  --gold-glow: rgba(207, 224, 255, 0.30);
+  --violet: #a99cff;         /* 星云紫：AI / 时间胶囊 */
+  --violet-dim: rgba(169, 156, 255, 0.12);
+  --blue: #7ea2ff;           /* 银河蓝：链接 / 信息 / 公开 */
+  --blue-dim: rgba(126, 162, 255, 0.12);
 
   /* ---- 色彩：文本 ---- */
-  --text-1: #eef0ff;
-  --text-2: #a8b0d0;
-  --text-3: #6d7699;
+  --text-1: #eef0f8;
+  --text-2: #a6adc6;
+  --text-3: #626a86;
 
   /* ---- 色彩：边界 ---- */
-  --line: rgba(148, 160, 224, 0.14);
-  --line-strong: rgba(148, 160, 224, 0.26);
+  --line: rgba(188, 202, 244, 0.13);
+  --line-strong: rgba(188, 202, 244, 0.26);
 
   /* ---- 情绪色（与恒星光谱色一致）---- */
   --em-hope: #ffd166;      /* 希望 */
@@ -40,9 +40,9 @@
   --em-relief: #7ddba3;    /* 释然 */
 
   /* ---- 字体 ---- */
-  --serif: 'Noto Serif SC', 'Songti SC', 'STSong', 'SimSun', serif;
-  --sans: 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
-  --mono: ui-monospace, 'SF Mono', 'Fira Code', Consolas, monospace;
+  --serif: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', 'STSong', 'SimSun', serif;
+  --sans: 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, 'Courier New', monospace;
 
   /* ---- 圆角 ---- */
   --r-sm: 8px;
@@ -58,6 +58,7 @@
   --glow-gold: 0 0 24px var(--gold-glow);
 
   /* ---- 动效 ---- */
+  --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --dur-fast: 150ms;
   --dur-normal: 300ms;
@@ -79,7 +80,7 @@ body {
 }
 
 ::selection {
-  background: rgba(246, 201, 118, 0.32);
+  background: rgba(207, 224, 255, 0.24);
   color: #fff;
 }
 
@@ -104,8 +105,8 @@ body {
    ============================================================ */
 
 @keyframes sp-breathe {
-  0%, 100% { box-shadow: 0 0 18px rgba(246, 201, 118, 0.28), 0 8px 28px rgba(0, 0, 0, 0.5); }
-  50% { box-shadow: 0 0 38px rgba(246, 201, 118, 0.55), 0 8px 28px rgba(0, 0, 0, 0.5); }
+  0%, 100% { box-shadow: 0 0 18px rgba(207, 224, 255, 0.24), 0 8px 28px rgba(0, 0, 0, 0.5); }
+  50% { box-shadow: 0 0 38px rgba(207, 224, 255, 0.48), 0 8px 28px rgba(0, 0, 0, 0.5); }
 }
 
 @keyframes sp-pulse {

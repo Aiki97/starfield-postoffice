@@ -53,9 +53,9 @@ export interface StarData {
   spectrum: string;
   /** HYG 编号 */
   id: number;
-  /** 赤经 */
+  /** 赤经（HYG 原始单位：小时，0–24；显示/天球计算需 ×15 转成度） */
   ra: number;
-  /** 赤纬 */
+  /** 赤纬（度） */
   dec: number;
 }
 

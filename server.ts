@@ -47,6 +47,16 @@ import { ensureCareGuidance } from './server/careGuidance';
 import { computeMoodTrend, type EmotionRecord } from './server/emotionalTrend';
 import { consult, type ConsultContext } from './server/consult';
 import { starPositionFrom, starColorFromBv, withStarVisuals } from './server/starMath';
+import { startWorldClock, listWorldEvents } from './server/worldClock';
+import {
+  buildResonanceLinks,
+  applyResonanceHysteresis,
+  DEFAULT_RESONANCE_OPTIONS,
+  RESONANCE_POLICY_VERSION,
+  type ResonanceInput,
+  type ResonanceMemory,
+  type ResonanceResult,
+} from './src/utils/resonanceLinks';
 
 // 本地开发：加载 .env（Node ≥20.12 原生支持；生产环境由平台注入环境变量，无 .env 时静默跳过）
 try {
@@ -849,9 +859,14 @@ app.post('/api/analyze', analyzeLimiter, async (req, res) => {
 });
 
 // 1. GET /api/public-stars
-app.get('/api/public-stars', async (_req, res) => {
-  try {
+app.get('/api/public-stars', async (req, res) => {  try {
     await promoteArrivedLetters();
+    // 举报者本人视角：已举报过的信不再返回，避免刷新后“复活”。
+    // 服务端过滤而不是只靠 localStorage，换设备/清缓存也不会再看到。
+    const viewerId = typeof req.query.userId === 'string' ? req.query.userId.trim().slice(0, 64) : '';
+    const viewerFilter = viewerId
+      ? 'AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.emotion_id = e.id AND r.user_id = ?)'
+      : '';
     const stars = await db.queryAll(`
       SELECT
         e.id, e.content, e.emotion_type, e.temperature, e.weight, e.time_feel, e.intensity,
@@ -874,9 +889,10 @@ app.get('/api/public-stars', async (_req, res) => {
         FROM echoes GROUP BY emotion_id
       ) ec ON e.id = ec.emotion_id
       WHERE e.is_public = 1 AND e.status = 'visible' AND e.risk = 0
+      ${viewerFilter}
       ORDER BY e.created_at DESC
       LIMIT 50
-    `);
+    `, viewerId ? [viewerId] : []);
 
     // 解密 + 可读性过滤：密钥缺失/轮换时不要把 enc:v1:... 密文当正文展示
     const readable = [];
@@ -896,6 +912,86 @@ app.get('/api/public-stars', async (_req, res) => {
   } catch (e) {
     console.error('获取公开星穹失败:', e);
     res.json(process.env.SEED_DEMO === '1' ? PRESET_PUBLIC_STARS : []);
+  }
+});
+
+/**
+ * 共鸣星链：把「情绪同频 + 天球相邻」的匿名公开信连成短暂星链。
+ * 只读取情绪数值、星锚与时间；不读正文、不返回用户 id。
+ * 结果缓存 60 秒，避免每次请求都做 O(n²) 连边。
+ */
+const parseDbTime = (value: unknown): number => {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'number') return value;
+  const raw = String(value ?? '').trim();
+  if (!raw) return 0;
+  const ms = Date.parse(raw.includes('T') ? raw : `${raw.replace(' ', 'T')}Z`);
+  return Number.isFinite(ms) ? ms : 0;
+};
+
+let resonanceCache: { at: number; data: ResonanceResult } | null = null;
+let resonanceMemory: ResonanceMemory = {};
+const RESONANCE_CACHE_MS = 60 * 1000;
+
+app.get('/api/resonance-links', async (_req, res) => {
+  const empty: ResonanceResult = {
+    links: [],
+    windowHours: 0,
+    sampleCount: 0,
+    suppressedCount: 0,
+    policyVersion: RESONANCE_POLICY_VERSION,
+  };
+  try {
+    const now = Date.now();
+    if (resonanceCache && now - resonanceCache.at < RESONANCE_CACHE_MS) {
+      return res.json(resonanceCache.data);
+    }
+
+    const maxDays = Math.ceil(
+      DEFAULT_RESONANCE_OPTIONS.windowHours[DEFAULT_RESONANCE_OPTIONS.windowHours.length - 1] / 24,
+    );
+    const cutoff = db.isMysql
+      ? `DATE_SUB(NOW(), INTERVAL ${maxDays} DAY)`
+      : `datetime('now', '-${maxDays} days')`;
+    const rows = await db.queryAll<Record<string, unknown>>(`
+      SELECT
+        e.id, e.user_id, e.star_id, e.emotion_type, e.temperature, e.weight, e.time_feel,
+        e.intensity, e.valence, e.arousal, e.dominance, e.created_at,
+        s.ra, s.${starCol()}, s.distance
+      FROM emotions e
+      JOIN star_index s ON e.star_id = s.id
+      WHERE e.is_public = 1 AND e.status = 'visible' AND e.risk = 0
+        AND e.created_at >= ${cutoff}
+      ORDER BY e.created_at DESC
+      LIMIT 2000
+    `);
+
+    const letters: ResonanceInput[] = rows
+      .map((row) => {
+        const dec = Number(row.dec ?? row.decl) || 0;
+        const distance = Number(row.distance) || 0;
+        return {
+          id: Number(row.id),
+          userId: String(row.user_id ?? ''),
+          starId: Number(row.star_id),
+          band: resonanceOf(row),
+          createdAt: parseDbTime(row.created_at),
+          position: starPositionFrom(Number(row.ra) || 0, dec, distance),
+          valence: Number(row.valence) || 5,
+          arousal: Number(row.arousal) || 5,
+        };
+      })
+      .filter((l) => Number.isFinite(l.starId) && l.createdAt > 0);
+
+    const built = buildResonanceLinks(letters, now);
+    const withHysteresis = applyResonanceHysteresis(built.links, resonanceMemory, now);
+    resonanceMemory = withHysteresis.memory;
+    const data: ResonanceResult = { ...built, links: withHysteresis.links };
+    resonanceCache = { at: now, data };
+    res.json(data);
+  } catch (e) {
+    console.error('获取共鸣星链失败:', e);
+    res.json(empty);
   }
 });
 
@@ -1590,6 +1686,17 @@ app.get('/api/health', async (_req, res) => {
 // 静态文件服务（前端）
 // ============================================================
 
+// 5.1 GET /api/world/events —— 世界自己发生过什么（与用户行为无关的事件流）
+app.get('/api/world/events', async (req, res) => {
+  try {
+    const limit = Number(req.query.limit) || 20;
+    const events = await listWorldEvents(db, limit);
+    res.json({ events });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : String(error) });
+  }
+});
+
 // 未定义的 /api/* 路由统一返回 JSON 404（避免被下方 SPA 兜底吞成 200 + index.html）
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: '接口不存在' });
@@ -1707,7 +1814,9 @@ const setupLiveRelay = (server: ReturnType<typeof createServer>) => {
     });
   });
   attachHeartbeat(wssLive);
-  console.log('📡 实时通道已启动：/ws/live（在线人数 + 流星）');
+  console.log('📡 实时通道已启动：/ws/live（在线人数 + 流星 + 世界事件）');
+  // 世界时钟：世界的存在感来自它自己会动，而不是用户点了什么
+  startWorldClock(db, liveBroadcast ?? undefined);
   return wssLive;
 };
 

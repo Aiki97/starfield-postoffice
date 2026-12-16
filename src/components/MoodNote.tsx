@@ -38,7 +38,7 @@ export const MoodNote = () => {
   return (
     <div className={phq9Care || trendCare ? `${s.moodNote} ${s.moodNoteCare}` : s.moodNote}>
       <div className={s.moodNoteTitle}>
-        {phq9Care || trendCare ? '🌙 星星想抱抱你' : '🌠 来自星星的小纸条'}
+        {phq9Care || trendCare ? '◐ 星星想抱抱你' : '✦ 来自星星的小纸条'}
       </div>
       <div className={s.moodNoteMsg}>{msg}</div>
     </div>

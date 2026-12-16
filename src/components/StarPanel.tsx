@@ -11,11 +11,16 @@ import { useState, useRef, useEffect } from 'react';
 import { useStarStore, ECHO_LABELS, type StarLetter, type PublicStar, type EchoType, type EmotionVector } from '../store/starStore';
 import type { StarData } from '../utils/parseHYG';
 import { matchStarKnowledgeWithDist } from '../data/starKnowledge';
-import { getSkyPosition, azimuthToText, altitudeToText } from '../utils/skyPosition';
+import { CONSTELLATIONS } from '../data/constellations';
+import { getSkyPosition, azimuthToText, altitudeToText, DEFAULT_LOCATION } from '../utils/skyPosition';
+import { starSkyPosition } from '../utils/skyProjection';
+import { constellationSkyCenter, findNearestStar } from '../utils/starGuide';
+import { pickEpochStar } from '../utils/tonight';
 import { speak, isSpeechSynthesisSupported } from '../utils/speech';
 import { track } from '../utils/telemetry';
 import { sendReport } from '../utils/api';
 import { EmotionTag, EMOTION_LABELS } from './EmotionTag';
+import { deliveryBadge } from '../utils/deliveryState';
 import s from '../App.module.css';
 
 const TEMP_LABELS: Record<string, string> = {
@@ -53,8 +58,17 @@ interface StarPanelProps {
 export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPanelProps) => {
   const hasEchoSent = useStarStore((st) => st.hasEchoSent);
   const kidMode = useStarStore((st) => st.kidMode);
+  const collections = useStarStore((st) => st.collections);
   const toggleCollect = useStarStore((st) => st.toggleCollect);
   const hasCollected = useStarStore((st) => st.hasCollected);
+  const markStarVisited = useStarStore((st) => st.markStarVisited);
+  const stars = useStarStore((st) => st.stars);
+  const setViewMode = useStarStore((st) => st.setViewMode);
+  const setSkyEpoch = useStarStore((st) => st.setSkyEpoch);
+  const setConstellationFocus = useStarStore((st) => st.setConstellationFocus);
+  const markConstellationVisited = useStarStore((st) => st.markConstellationVisited);
+  const setCameraTarget = useStarStore((st) => st.setCameraTarget);
+  const setCameraTargetEmotion = useStarStore((st) => st.setCameraTargetEmotion);
   const starNames = useStarStore((st) => st.starNames);
   const setName = useStarStore((st) => st.setName);
   const [naming, setNaming] = useState(false);
@@ -81,31 +95,75 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
   };
 
   // 星光档案：真实恒星知识匹配（星座/神话/中国星宿/诗词）
-  const knowledge = matchStarKnowledgeWithDist(star.ra, star.dec);
+  // HYG 的 ra 是「小时」，知识库是「度」，这里先 ×15 再匹配
+  const knowledge = matchStarKnowledgeWithDist(star.ra * 15, star.dec);
   // 查看知识卡埋点（只带星名，一次；副作用放 useEffect，避免 StrictMode 双渲染重复上报）
   const knowledgeTracked = useRef<string | null>(null);
   useEffect(() => {
     if (knowledge && knowledgeTracked.current !== knowledge.knowledge.name) {
       knowledgeTracked.current = knowledge.knowledge.name;
       track('knowledge_viewed', { starName: knowledge.knowledge.name });
+      markStarVisited(knowledge.knowledge.name);
     }
-  }, [knowledge]);
+  }, [knowledge, markStarVisited]);
 
   // 这颗星的诗意名字：用户命名 > 知识库名 > 情绪之星
   const poeticName = starNames[star.id] || knowledge?.knowledge.name || (emotion ? `${EMOTION_LABELS[emotion.type] || '未命名'}之星` : '未命名的星');
   const distanceLy = (star.distance * 3.262).toFixed(1);
   const spectrumKey = (star.spectrum || '').trim()[0]?.toUpperCase() || '';
 
+  // 探索发现：从一颗星认识它所在的星座，而不是一开始就把 88 条线铺满天空
+  const constellation = knowledge
+    ? CONSTELLATIONS.find((c) => c.nameZh === knowledge.knowledge.constellation)
+    : undefined;
+
+  const discoverConstellation = () => {
+    if (!constellation) return;
+    setViewMode('sky');
+    setSkyEpoch(null);
+    setCameraTargetEmotion(null);
+    setConstellationFocus(constellation.id);
+    markConstellationVisited(constellation.id);
+    setCameraTarget(constellationSkyCenter(constellation));
+    track('constellation_discovered', {
+      constellationId: constellation.id,
+      starName: knowledge?.knowledge.name,
+    });
+    onClose();
+  };
+
+  /** 把这封信写下的那一刻，还原成当时当地的星空 */
+  const goLetterSky = () => {
+    if (!activeLetter) return;
+    const when = new Date(activeLetter.createdAt);
+    const pick = pickEpochStar(when, DEFAULT_LOCATION);
+    const hit = findNearestStar(stars, pick.knowledge.ra, pick.knowledge.dec, 1.2);
+    setViewMode('sky');
+    setSkyEpoch({
+      time: activeLetter.createdAt,
+      lat: DEFAULT_LOCATION.lat,
+      lng: DEFAULT_LOCATION.lng,
+    });
+    setCameraTargetEmotion(null);
+    setCameraTarget(
+      hit ? starSkyPosition(hit.star) : starSkyPosition(pick.knowledge),
+    );
+    track('sky_time_letter');
+    onClose();
+  };
+
   return (
     <div className={s.starPanel}>
       <button className={s.starPanelClose} onClick={onClose} title="收起">✕</button>
 
-      {/* 头部：星徽 + 星表编号 + 诗意星名 */}
+      {/* 头部：星表编号（眼科标签）+ 诗意星名（大标题） */}
       <div className={s.spHead}>
-        <span className={s.spStarIco}>✦</span>
-        <span className={s.spCatalog}>HYG-{star.id}</span>
+        <div className={s.spEyebrow}>
+          <span className={s.spStarIco}>✦</span>
+          HYG-{star.id}
+          {!isOwn && <span className={s.spSub}>· 来自远方的星穹</span>}
+        </div>
         <h4 className={s.spName}>「{poeticName}」</h4>
-        {!isOwn && <span className={s.spSub}>· 来自远方的星穹</span>}
       </div>
 
       {/* 情绪 + 匿名标识 */}
@@ -114,6 +172,11 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
           <EmotionTag type={emotion.type} />
           <span className={s.m}>{isOwn ? '我的恒星' : '匿名星穹'}</span>
           {sealed && <span className={s.m} style={{ color: 'var(--violet)' }}>⏳ 封印中</span>}
+          {deliveryBadge(letter?.delivery) && (
+            <span className={s.m} style={{ color: 'var(--violet)' }}>
+              {deliveryBadge(letter?.delivery)}
+            </span>
+          )}
         </div>
       )}
 
@@ -143,16 +206,21 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
               onClick={() => speak(activeLetter.content)}
               title="朗读这封信"
             >
-              🔊
+              ◍
             </button>
           )}
           {sealed ? (
             <div className={`${s.spLetter} ${s.capsuled}`}>
-              🔒 这封信寄给未来的自己，封印中 ·{' '}
+              ◷ 这封信寄给未来的自己，封印中 ·{' '}
               {Math.max(0, Math.ceil((letter!.capsuleOpenAt! - Date.now()) / 86400000))} 天后开启
             </div>
           ) : (
-            <div className={s.spLetter}>“{activeLetter.content}”</div>
+            <>
+              <div className={s.spLetter}>“{activeLetter.content}”</div>
+              <button className={s.spTimeBtn} onClick={goLetterSky}>
+                ◷ 回到写下这封信时的星空
+              </button>
+            </>
           )}
         </div>
       )}
@@ -170,9 +238,20 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
         <div className={s.spKnowledge}>
           <div className={s.spKnowledgeHead}>
             <span className={s.spKnowledgeTitle}>✦ 星光档案</span>
-            <span className={s.spKnowledgeConst}>
-              {knowledge.knowledge.constellation} · {knowledge.knowledge.constellationEn}
-            </span>
+            {constellation ? (
+              <button
+                className={s.spKnowledgeConst}
+                onClick={discoverConstellation}
+                title={`发现${constellation.nameZh}，看看它的轮廓`}
+              >
+                {knowledge.knowledge.constellation} · {knowledge.knowledge.constellationEn}
+                <span className={s.spDiscover}>发现 →</span>
+              </button>
+            ) : (
+              <span className={s.spKnowledgeConst}>
+                {knowledge.knowledge.constellation} · {knowledge.knowledge.constellationEn}
+              </span>
+            )}
             <button
               className={`${s.spCollect} ${hasCollected(knowledge.knowledge.name) ? s.on : ''}`}
               onClick={() => {
@@ -241,7 +320,7 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
                 setNaming(true);
               }}
             >
-              {starNames[star.id] ? `⭐ 已命名：${starNames[star.id]}（点击修改）` : '✏️ 为这颗星命名'}
+              {starNames[star.id] ? `✦ 已命名：${starNames[star.id]}（点击修改）` : '✎ 为这颗星命名'}
             </button>
           )}
         </div>
@@ -346,25 +425,25 @@ export const StarPanel = ({ star, letter, publicStar, onEcho, onClose }: StarPan
 
       {/* 天文参数（折叠：留给想了解真实宇宙的人） */}
       <details className={s.spDetails}>
-        <summary>🔭 查看这颗星的真实数据</summary>
+        <summary>◈ 查看这颗星的真实数据</summary>
         <div className={s.spDataGrid}>
           <span>距离</span><span className={s.v}>{(star.distance * 3.262).toFixed(1)} 光年</span>
           <span>视星等</span><span className={s.v}>{star.magnitude.toFixed(2)}</span>
           <span>光谱型</span><span className={s.v}>{star.spectrum || '—'}</span>
-          <span>赤经 / 赤纬</span><span className={s.v}>{star.ra.toFixed(1)}° / {star.dec.toFixed(1)}°</span>
+          <span>赤经 / 赤纬</span><span className={s.v}>{(star.ra * 15).toFixed(1)}° / {star.dec.toFixed(1)}°</span>
         </div>
         {/* 此刻它在天空哪里（P2-1：把"宇宙记得你"讲成人话，默认按北京估算） */}
         {(() => {
-          const pos = getSkyPosition(star.ra, star.dec);
+          const pos = getSkyPosition(star.ra * 15, star.dec);
           return (
             <div className={s.spSkyPos}>
               {pos.altitude > 0 ? (
                 <>
-                  🌌 现在抬头的方向：<b style={{ color: 'var(--text-1)' }}>{azimuthToText(pos.azimuth)}方</b>
+                  ⌖ 现在抬头的方向：<b style={{ color: 'var(--text-1)' }}>{azimuthToText(pos.azimuth)}方</b>
                   ，{altitudeToText(pos.altitude)}。
                 </>
               ) : (
-                <>🌙 这颗星此刻在地平线下，等晚一点，它会在{azimuthToText(pos.azimuth)}方升起。</>
+                <>◐ 这颗星此刻在地平线下，等晚一点，它会在{azimuthToText(pos.azimuth)}方升起。</>
               )}
               <div className={s.hint}>按北京时间估算 · 真实位置以仰望为准</div>
             </div>

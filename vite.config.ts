@@ -130,6 +130,8 @@ export default defineConfig({
     chunkSizeWarningLimit: 800,
   },
   server: {
+    // 自动化验证用的临时浏览器 profile 里有被锁定的缓存文件，不能进 watch
+    watch: { ignored: ['**/.tmp_verify/**'] },
     proxy: {
       // 开发环境：将 /api/* 转发到 Vercel dev server 或本地代理
       '/api': {

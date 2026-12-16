@@ -21,12 +21,20 @@
  */
 
 import initSqlJs, { type Database } from 'sql.js';
-import { readFileSync, existsSync, writeFileSync } from 'fs';
+import { readFileSync, existsSync, writeFileSync, mkdirSync, renameSync, unlinkSync } from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = process.env.SQLITE_PATH || path.join(__dirname, '..', 'star_post.db');
+// 落盘位置只有两种合法来源：显式配置，或本地开发的当前目录。
+// 绝不默认落到应用目录——容器重部署时镜像层被整体替换，数据库文件会跟着消失。
+const DB_PATH = (() => {
+  if (process.env.SQLITE_PATH) return process.env.SQLITE_PATH;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      '生产环境必须显式设置 SQLITE_PATH：默认路径位于应用目录，重部署会丢掉全部信件。',
+    );
+  }
+  return path.join(process.cwd(), 'star_post.db');
+})();
 
 export interface DbAdapter {
   init(): Promise<void>;
@@ -46,7 +54,6 @@ export interface DbAdapter {
 class SqlJsAdapter implements DbAdapter {
   private db!: Database;
   private dirty = false;
-  private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
   async init() {
     const SQL = await initSqlJs();
@@ -112,31 +119,44 @@ class SqlJsAdapter implements DbAdapter {
     this.markDirty();
   }
 
-  /** 延迟落盘：脏标记 + 节流 */
+  /** 写后立即落盘。落盘是提交语义的一部分，不是后台优化——失败必须向上抛。 */
   private markDirty() {
     this.dirty = true;
-    if (!this.saveTimer) {
-      this.saveTimer = setTimeout(() => {
-        this.saveTimer = null;
-        this.saveNow();
-      }, 800);
-    }
+    this.saveNow();
   }
 
+  /**
+   * 把内存库整份写到磁盘。
+   *
+   * 先写同目录临时文件再 rename：rename 是原子的，进程写一半被杀时 DB_PATH
+   * 要么是旧的全量、要么是新的全量，不会是被截断的半份。
+   * 失败直接抛给调用方，绝不吞掉——吞掉就是把「保存失败」伪装成「保存成功」。
+   */
   saveNow() {
     if (!this.dirty && existsSync(DB_PATH)) return; // 无变更时跳过
+    const data = Buffer.from(this.db.export());
+    mkdirSync(path.dirname(DB_PATH), { recursive: true });
+    const tmp = `${DB_PATH}.tmp-${process.pid}`;
+    writeFileSync(tmp, data);
     try {
-      const data = this.db.export();
-      writeFileSync(DB_PATH, Buffer.from(data));
-      this.dirty = false;
+      renameSync(tmp, DB_PATH);
     } catch (e) {
-      console.error('保存数据库失败:', e);
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* 临时文件已被 rename 移走或从未生成：清理失败不改变要抛出的错误 */
+      }
+      throw e;
     }
+    this.dirty = false;
   }
 
   close() {
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveNow();
+    try {
+      this.saveNow();
+    } catch (e) {
+      console.error('关闭时落盘失败，这部分数据会丢:', e);
+    }
   }
 }
 

@@ -11,6 +11,7 @@ import * as THREE from 'three';
 import { useStarStore, type StarLetter } from '../store/starStore';
 import type { StarData } from '../utils/parseHYG';
 import { latestPerStar } from '../utils/starGlow';
+import { projectToSky } from '../utils/skyProjection';
 
 /** 情绪 → 辉光色（温柔而亮眼，让"我的星"在星海里被一眼认出） */
 const EMOTION_GLOW: Record<string, string> = {
@@ -23,6 +24,8 @@ const EMOTION_GLOW: Record<string, string> = {
 };
 
 const GLOW_SIZE = 58;
+/** 屏幕上的辉光直径（像素）：飞近后保持克制，不遮住恒星本身 */
+const GLOW_PX = 38;
 
 /** 柔和的径向光晕纹理（一次生成，多星复用） */
 const makeGlowTexture = (): THREE.Texture => {
@@ -47,7 +50,9 @@ const makeGlowTexture = (): THREE.Texture => {
 export const MyStarGlows = () => {
   const stars = useStarStore((s) => s.stars);
   const letters = useStarStore((s) => s.letters);
+  const viewMode = useStarStore((s) => s.viewMode);
   const setSelectedStar = useStarStore((s) => s.setSelectedStar);
+  const setCameraTarget = useStarStore((s) => s.setCameraTarget);
   const glowTexture = useMemo(makeGlowTexture, []);
   useEffect(() => () => { glowTexture.dispose(); }, [glowTexture]);
   const refs = useRef<(THREE.Sprite | null)[]>([]);
@@ -62,13 +67,16 @@ export const MyStarGlows = () => {
     return list;
   }, [letters, stars]);
 
-  // 柔和呼吸：各自错相位，安静不抢眼
-  useFrame((_, delta) => {
+  // 柔和呼吸：各自错相位，安静不抢眼（世界尺寸随距离补偿，屏幕上恒定约 GLOW_PX 像素）
+  useFrame((state, delta) => {
     phase.current += delta;
+    const cam = state.camera as THREE.PerspectiveCamera;
+    const pxPerWorld = state.size.height / (2 * Math.tan((cam.fov * Math.PI) / 360));
     refs.current.forEach((sp, i) => {
       if (!sp) return;
       const pulse = 1 + Math.sin(phase.current * 1.4 + i * 1.9) * 0.2;
-      sp.scale.setScalar(pulse * GLOW_SIZE);
+      const dist = cam.position.distanceTo(sp.position);
+      sp.scale.setScalar((GLOW_PX / pxPerWorld) * dist * pulse);
     });
   });
 
@@ -76,13 +84,20 @@ export const MyStarGlows = () => {
     <>
       {items.map(({ l, star }, i) => {
         const color = EMOTION_GLOW[l.emotion.type] || '#ffffff';
+        const position = viewMode === 'sky'
+          ? projectToSky(star.ra * 15, star.dec)
+          : star.position;
         return (
           <sprite
             key={`${l.starId}-${l.emotionId ?? l.createdAt}`}
             ref={(el) => { refs.current[i] = el; }}
-            position={[star.position[0], star.position[1], star.position[2]]}
+            position={position}
             scale={[GLOW_SIZE, GLOW_SIZE, 1]}
-            onClick={() => setSelectedStar(star)}
+            onClick={(e) => {
+              e.stopPropagation();
+              setSelectedStar(star);
+              if (viewMode === 'sky') setCameraTarget(position);
+            }}
           >
             <spriteMaterial
               map={glowTexture}

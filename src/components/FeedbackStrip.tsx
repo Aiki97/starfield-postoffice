@@ -51,7 +51,7 @@ export const FeedbackStrip = () => {
           onClick={() => setOpen(true)}
           style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#8ea4c4', fontSize: 12 }}
         >
-          💌 如果可以，告诉星星这封信带给你的变化
+          ✉ 如果可以，告诉星星这封信带给你的变化
         </button>
       ) : (
         <>

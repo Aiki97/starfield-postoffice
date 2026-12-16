@@ -27,6 +27,17 @@ export interface LocationLike {
 export const DEFAULT_LOCATION: LocationLike = { lat: 39.9042, lng: 116.4074 };
 
 /**
+ * 地方恒星时（度，0~360）。
+ * 简化公式，误差对"大概方向"与"某一刻的星空朝向"足够。
+ */
+export const localSiderealTimeDeg = (date: Date, lng: number): number => {
+  const d = (date.getTime() - J2000) / 86400000;
+  const ut = date.getUTCHours() + date.getUTCMinutes() / 60 + date.getUTCSeconds() / 3600;
+  const lst = (100.46 + 0.985647 * d + lng + 15 * ut) % 360;
+  return ((lst % 360) + 360) % 360;
+};
+
+/**
  * RA/Dec → Alt/Az（简化公式，误差对"大概方向"足够）
  * @param raDeg 赤经（度）
  * @param decDeg 赤纬（度）
@@ -37,13 +48,7 @@ export const getSkyPosition = (
   loc: LocationLike = DEFAULT_LOCATION,
   date = new Date(),
 ): SkyPosition => {
-  // 儒略日偏移（自 J2000）
-  const d = (date.getTime() - J2000) / 86400000;
-  // 世界时（小时，含小数）
-  const ut = date.getUTCHours() + date.getUTCMinutes() / 60 + date.getUTCSeconds() / 3600;
-  // 地方恒星时（简化公式）
-  let lst = (100.46 + 0.985647 * d + loc.lng + 15 * ut) % 360;
-  lst = ((lst % 360) + 360) % 360;
+  const lst = localSiderealTimeDeg(date, loc.lng);
   // 时角
   const ha = ((lst - raDeg) % 360 + 360) % 360;
 

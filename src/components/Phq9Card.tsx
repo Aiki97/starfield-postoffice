@@ -22,6 +22,9 @@ const HELP_LINES = [
   '北京心理危机研究与干预中心：010-82951332',
 ];
 
+const LINE = 'rgba(188, 202, 244, 0.13)';
+const LINE_SOFT = 'rgba(188, 202, 244, 0.1)';
+
 export const Phq9Card = ({ onClose }: { onClose: () => void }) => {
   const [answers, setAnswers] = useState<number[]>(new Array(9).fill(-1));
   const [result, setResult] = useState<Phq9Result | null>(null);
@@ -47,7 +50,7 @@ export const Phq9Card = ({ onClose }: { onClose: () => void }) => {
       onClick={onClose}
       style={{
         position: 'fixed', inset: 0, zIndex: 80,
-        background: 'rgba(4, 8, 18, 0.78)', backdropFilter: 'blur(8px)',
+        background: 'rgba(0, 2, 6, 0.74)', backdropFilter: 'blur(8px)',
         display: 'flex', alignItems: 'center', justifyContent: 'center',
         padding: 20,
       }}
@@ -56,18 +59,23 @@ export const Phq9Card = ({ onClose }: { onClose: () => void }) => {
         onClick={(e) => e.stopPropagation()}
         style={{
           width: 'min(560px, 94vw)', maxHeight: '84vh', overflowY: 'auto',
-          background: 'rgba(10, 16, 32, 0.97)', border: '1px solid rgba(100, 140, 200, 0.18)',
-          borderRadius: 20, padding: '24px 26px', color: '#d8e4f4',
-          boxShadow: '0 24px 80px rgba(0,0,0,0.6)', animation: 'slideUp 0.3s ease-out',
+          background: 'rgba(8, 10, 19, 0.9)', border: `1px solid ${LINE}`,
+          borderRadius: 16, padding: '26px 26px 24px', color: '#eef0f8',
+          boxShadow: '0 24px 80px rgba(0,0,0,0.6)',
+          backdropFilter: 'blur(26px) saturate(135%)',
+          animation: 'slideUp 0.3s ease-out',
         }}
       >
-        {/* 头部 */}
+        {/* 头部：眼科标签 + 衬线标题 */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8 }}>
           <div>
-            <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: 0.5 }}>
-              {result ? result.title : '⚖️ 心情自评'}
+            <div style={{ fontFamily: 'var(--mono)', fontSize: 8.5, letterSpacing: '2.2px', color: '#626a86', marginBottom: 7 }}>
+              ✦ 在此 · 心情自评
             </div>
-            <div style={{ fontSize: 12, color: '#6a7a90', marginTop: 4, lineHeight: 1.6 }}>
+            <div style={{ fontFamily: 'var(--serif)', fontSize: 20, fontWeight: 600, letterSpacing: '2px' }}>
+              {result ? result.title : '心情自评'}
+            </div>
+            <div style={{ fontSize: 12, color: '#626a86', marginTop: 6, lineHeight: 1.7 }}>
               {result
                 ? '关于「过去两周」的自评结果'
                 : '9 个问题，关于「过去两周」的你。写下来的答案，只属于这一刻。'}
@@ -77,8 +85,8 @@ export const Phq9Card = ({ onClose }: { onClose: () => void }) => {
             onClick={onClose}
             aria-label="关闭"
             style={{
-              width: 32, height: 32, borderRadius: 10, border: 'none', cursor: 'pointer',
-              background: 'rgba(255,255,255,0.06)', color: '#6a7a90', fontSize: 16, flexShrink: 0,
+              width: 30, height: 30, borderRadius: 8, border: 'none', cursor: 'pointer',
+              background: 'rgba(255,255,255,0.04)', color: '#626a86', fontSize: 15, flexShrink: 0,
             }}
           >
             ✕
@@ -92,12 +100,12 @@ export const Phq9Card = ({ onClose }: { onClose: () => void }) => {
               <div
                 key={item.id}
                 style={{
-                  marginTop: 14, padding: '12px 14px', borderRadius: 12,
-                  background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(100,140,200,0.08)',
+                  marginTop: 12, padding: '12px 14px', borderRadius: 12,
+                  background: 'rgba(255,255,255,0.02)', border: `1px solid ${LINE_SOFT}`,
                 }}
               >
                 <div style={{ fontSize: 14, lineHeight: 1.6 }}>
-                  <span style={{ color: '#7fb2ff', marginRight: 8 }}>{item.id}.</span>
+                  <span style={{ color: '#8ab8ff', marginRight: 8 }}>{item.id}.</span>
                   {item.question}
                 </div>
                 <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
@@ -109,9 +117,10 @@ export const Phq9Card = ({ onClose }: { onClose: () => void }) => {
                         onClick={() => setAnswers((prev) => prev.map((v, idx) => (idx === i ? opt.value : v)))}
                         style={{
                           flex: 1, minWidth: 86, padding: '7px 4px', borderRadius: 8, cursor: 'pointer',
-                          fontSize: 12, border: `1px solid ${selected ? 'rgba(127,178,255,0.7)' : 'rgba(255,255,255,0.1)'}`,
-                          background: selected ? 'rgba(127,178,255,0.18)' : 'transparent',
-                          color: selected ? '#cfe0ff' : '#7d8ba5', transition: 'all 0.15s',
+                          fontSize: 12,
+                          border: `1px solid ${selected ? 'rgba(207, 224, 255, 0.7)' : 'rgba(188, 202, 244, 0.14)'}`,
+                          background: selected ? 'rgba(207, 224, 255, 0.14)' : 'transparent',
+                          color: selected ? '#eaf2ff' : '#a6adc6', transition: 'all 0.15s',
                         }}
                       >
                         {opt.label}
@@ -124,17 +133,17 @@ export const Phq9Card = ({ onClose }: { onClose: () => void }) => {
 
             {/* 进度与提交 */}
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 20 }}>
-              <span style={{ fontSize: 12, color: answeredCount === 9 ? '#9ad0ff' : '#6a7a90' }}>
+              <span style={{ fontSize: 12, fontFamily: 'var(--mono)', letterSpacing: '0.6px', color: answeredCount === 9 ? '#cfe0ff' : '#626a86' }}>
                 已完成 {answeredCount} / 9
               </span>
               <button
                 onClick={submit}
                 disabled={!canSubmit}
                 style={{
-                  padding: '10px 26px', borderRadius: 12, cursor: canSubmit ? 'pointer' : 'not-allowed',
+                  padding: '10px 26px', borderRadius: 10, cursor: canSubmit ? 'pointer' : 'not-allowed',
                   border: 'none', fontSize: 14, fontWeight: 600,
-                  background: canSubmit ? 'linear-gradient(135deg, #4a7fd0, #6a5acd)' : 'rgba(255,255,255,0.08)',
-                  color: canSubmit ? '#fff' : '#5a6a85', opacity: canSubmit ? 1 : 0.6,
+                  background: canSubmit ? '#cfe0ff' : 'rgba(255,255,255,0.06)',
+                  color: canSubmit ? '#070a12' : '#626a86', opacity: canSubmit ? 1 : 0.7,
                 }}
               >
                 看看结果
@@ -146,28 +155,28 @@ export const Phq9Card = ({ onClose }: { onClose: () => void }) => {
             {/* 结果区 */}
             <div
               style={{
-                marginTop: 16, padding: '16px 18px', borderRadius: 14,
-                background: 'linear-gradient(135deg, rgba(90,120,190,0.14), rgba(40,55,95,0.16))',
-                border: '1px solid rgba(100,140,200,0.16)',
+                marginTop: 16, padding: '16px 18px', borderRadius: 12,
+                background: 'rgba(207, 224, 255, 0.05)',
+                border: `1px solid ${LINE}`,
               }}
             >
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
-                <span style={{ fontSize: 30, fontWeight: 800, color: '#ffe9b8' }}>{result.total}</span>
-                <span style={{ fontSize: 14, color: '#b8c8e4' }}>分 · {result.label}</span>
+                <span style={{ fontSize: 30, fontWeight: 700, color: '#eaf2ff', fontFamily: 'var(--serif)' }}>{result.total}</span>
+                <span style={{ fontSize: 14, color: '#a6adc6' }}>分 · {result.label}</span>
               </div>
-              <div style={{ fontSize: 13, lineHeight: 1.8, color: '#c8d8ec', marginTop: 10 }}>{result.advice}</div>
+              <div style={{ fontSize: 13, lineHeight: 1.8, color: '#a6adc6', marginTop: 10 }}>{result.advice}</div>
             </div>
 
             {/* 求助通道（重度 / 第 9 项阳性时出现） */}
             {result.needsReferral && (
               <div
                 style={{
-                  marginTop: 12, padding: '14px 16px', borderRadius: 14,
-                  background: 'linear-gradient(135deg, rgba(150,80,60,0.18), rgba(60,42,66,0.20))',
-                  border: '1px solid rgba(255,170,140,0.30)',
+                  marginTop: 12, padding: '14px 16px', borderRadius: 12,
+                  background: 'rgba(255, 180, 140, 0.07)',
+                  border: '1px solid rgba(255, 180, 140, 0.28)',
                 }}
               >
-                <div style={{ fontSize: 14, fontWeight: 700, color: '#ffd9b0', marginBottom: 6 }}>💛 此刻，请把这份重量分出去</div>
+                <div style={{ fontSize: 14, fontWeight: 600, color: '#ffd9b0', marginBottom: 6 }}>◍ 此刻，请把这份重量分出去</div>
                 {HELP_LINES.map((line) => (
                   <div key={line} style={{ fontSize: 13, color: '#ffd9b0', lineHeight: 1.9 }}>· {line}</div>
                 ))}
@@ -175,7 +184,7 @@ export const Phq9Card = ({ onClose }: { onClose: () => void }) => {
             )}
 
             {/* 免责声明 */}
-            <div style={{ fontSize: 11, color: '#5a6a85', lineHeight: 1.8, marginTop: 14 }}>
+            <div style={{ fontSize: 11, color: '#626a86', lineHeight: 1.8, marginTop: 14 }}>
               {PHQ9_DISCLAIMER}
             </div>
 
@@ -183,8 +192,8 @@ export const Phq9Card = ({ onClose }: { onClose: () => void }) => {
               <button
                 onClick={reset}
                 style={{
-                  padding: '8px 18px', borderRadius: 10, cursor: 'pointer', fontSize: 13,
-                  border: '1px solid rgba(100,140,200,0.2)', background: 'transparent', color: '#8ea4c4',
+                  padding: '8px 18px', borderRadius: 8, cursor: 'pointer', fontSize: 13,
+                  border: `1px solid ${LINE}`, background: 'transparent', color: '#a6adc6',
                 }}
               >
                 再做一次

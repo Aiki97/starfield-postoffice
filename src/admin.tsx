@@ -30,12 +30,44 @@ interface Summary {
   note: string;
 }
 
+interface AdminReport {
+  emotion_id: number;
+  status: string;
+  emotion_type: string;
+  content: string;
+  reports: number;
+  last_report_at: string;
+  reasons: string;
+}
+
+const REASON_LABELS: Record<string, string> = {
+  spam: '广告/刷屏', abuse: '攻击/辱骂', sensitive: '敏感内容', other: '其他',
+};
+
+const STATUS_LABELS: Record<string, string> = {
+  visible: '公开中', hidden: '已折叠', archived: '已归档',
+};
+
+const STATUS_COLORS: Record<string, string> = {
+  visible: '#7fd0a8', hidden: '#ffb07f', archived: '#8ea4c4',
+};
+
+const formatTime = (value: string): string => {
+  const text = String(value || '').replace('T', ' ');
+  return text.slice(0, 16);
+};
+
+
 const g = (key: string): string => localStorage.getItem(key) || '';
 
 const AdminApp = () => {
   const [token, setToken] = useState<string>(() => g('starfield-admin-token'));
   const [data, setData] = useState<Summary | null>(null);
   const [security, setSecurity] = useState<Record<string, unknown> | null>(null);
+  const [reports, setReports] = useState<AdminReport[]>([]);
+  const [reportFilter, setReportFilter] = useState<'pending' | 'hidden' | 'all'>('pending');
+  const [actionId, setActionId] = useState<number | null>(null);
+  const [actionError, setActionError] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [lastFetched, setLastFetched] = useState('');
@@ -43,16 +75,28 @@ const AdminApp = () => {
   const fetchAll = async (tk: string) => {
     setLoading(true);
     setError('');
+    setActionError('');
     try {
-      const res = await fetch(`${API_BASE}/analytics/summary`, {
-        headers: { Authorization: `Bearer ${tk}` },
-      });
+      const [res, reportsRes] = await Promise.all([
+        fetch(`${API_BASE}/analytics/summary`, {
+          headers: { Authorization: `Bearer ${tk}` },
+        }),
+        fetch(`${API_BASE}/admin/reports`, {
+          headers: { Authorization: `Bearer ${tk}` },
+        }),
+      ]);
       if (res.status === 401 || res.status === 503) {
         setError('连接失败或令牌无效。请在本地 .env 配置 ADMIN_TOKEN 并携带相同值。');
         return;
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       setData(await res.json());
+      if (reportsRes.ok) {
+        setReports(await reportsRes.json());
+      } else {
+        setReports([]);
+        setActionError(`举报队列加载失败（HTTP ${reportsRes.status}）`);
+      }
       const sec = await fetch(`${API_BASE}/security-status`, { headers: { Authorization: `Bearer ${tk}` } });
       if (sec.ok) setSecurity(await sec.json());
       setLastFetched(new Date().toLocaleTimeString('zh-CN'));
@@ -60,6 +104,32 @@ const AdminApp = () => {
       setError('看板加载失败，请确认后端已启动（npm run server）。');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const updateReportStatus = async (id: number, status: 'visible' | 'hidden' | 'archived') => {
+    setActionId(id);
+    setActionError('');
+    try {
+      const res = await fetch(`${API_BASE}/admin/emotions/${id}/status`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ status }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        throw new Error(err.error || '操作失败');
+      }
+      setReports((prev) => prev.map((r) => (
+        r.emotion_id === id ? { ...r, status } : r
+      )));
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : '操作失败，请稍后重试');
+    } finally {
+      setActionId(null);
     }
   };
 
@@ -86,6 +156,12 @@ const AdminApp = () => {
   );
 
   const maxDist = Math.max(1, ...(data?.emotionDistribution ?? []).map((d) => d.cnt));
+  const filteredReports = reports.filter((r) => {
+    if (reportFilter === 'all') return true;
+    if (reportFilter === 'pending') return r.status === 'visible';
+    return r.status === 'hidden';
+  });
+  const pendingReports = reports.filter((r) => r.status === 'visible').length;
 
   return (
     <div style={{ minHeight: '100vh', background: '#060b16', color: '#d8e4f4', padding: '28px 20px 60px', fontFamily: 'system-ui, -apple-system, "PingFang SC", sans-serif' }}>
@@ -93,7 +169,7 @@ const AdminApp = () => {
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, marginBottom: 20 }}>
           <div>
             <div style={{ fontSize: 22, fontWeight: 800, letterSpacing: 1 }}>星穹邮局 · 运营看板</div>
-            <div style={{ fontSize: 12, color: '#6a7a90', marginTop: 4 }}>匿名聚合 · 不包含任何信件内容 · 长期迭代的数据底座</div>
+            <div style={{ fontSize: 12, color: '#6a7a90', marginTop: 4 }}>匿名聚合 · 统计不包含信件内容 · 举报队列仅供人工复核</div>
           </div>
           {data && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -126,6 +202,105 @@ const AdminApp = () => {
                   {stat('回声', data.overview.echoes)}
                   {stat('举报', data.overview.reports)}
                   {stat('行为事件', data.overview.events)}
+                </div>
+              ))}
+            </div>
+
+            {error && (
+              <div style={{ color: '#ff9c8a', fontSize: 12, marginBottom: 12 }}>{error}</div>
+            )}
+
+            {/* 举报队列：内容安全的日常运营入口 */}
+            <div style={{ marginBottom: 16 }}>
+              {card('内容安全 · 举报队列（人工复核）', (
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+                    {([
+                      ['pending', `待处理 ${pendingReports}`],
+                      ['hidden', '已折叠'],
+                      ['all', `全部 ${reports.length}`],
+                    ] as const).map(([key, label]) => (
+                      <button
+                        key={key}
+                        onClick={() => setReportFilter(key)}
+                        style={{
+                          padding: '5px 12px', borderRadius: 999, cursor: 'pointer', fontSize: 12,
+                          border: '1px solid rgba(100,140,200,0.3)',
+                          background: reportFilter === key ? 'rgba(90,140,220,0.28)' : 'transparent',
+                          color: reportFilter === key ? '#d8e4f4' : '#8ea4c4',
+                        }}
+                      >{label}</button>
+                    ))}
+                    <span style={{ fontSize: 11, color: '#6a7a90', marginLeft: 'auto' }}>
+                      仅展示被举报信件，用于人工复核；操作会记录日志
+                    </span>
+                  </div>
+
+                  {actionError && (
+                    <div style={{ color: '#ff9c8a', fontSize: 12, marginBottom: 10 }}>{actionError}</div>
+                  )}
+
+                  {filteredReports.length === 0 ? (
+                    <div style={{ fontSize: 12, color: '#6a7a90', padding: '6px 0' }}>
+                      {reportFilter === 'pending' ? '没有待处理的举报。' : '这个分类下暂无记录。'}
+                    </div>
+                  ) : filteredReports.map((r) => (
+                    <div key={r.emotion_id} style={{
+                      border: '1px solid rgba(120,150,200,0.14)', borderRadius: 12,
+                      padding: '12px 14px', marginBottom: 10, background: 'rgba(8,14,28,0.45)',
+                    }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+                        <span style={{ fontSize: 12, color: EMOTION_COLORS[r.emotion_type] || '#7fb2ff', fontWeight: 600 }}>
+                          #{r.emotion_id} · {EMOTION_LABELS[r.emotion_type] || r.emotion_type}
+                        </span>
+                        <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999, color: STATUS_COLORS[r.status] || '#8ea4c4', background: 'rgba(255,255,255,0.06)' }}>
+                          {STATUS_LABELS[r.status] || r.status}
+                        </span>
+                        <span style={{ fontSize: 11, color: '#ffd98a' }}>{r.reports} 人举报</span>
+                        <span style={{ fontSize: 11, color: '#6a7a90' }}>最近 {formatTime(r.last_report_at)}</span>
+                        <span style={{ fontSize: 11, color: '#9db0c8' }}>
+                          原因：{String(r.reasons || '').split(',').filter(Boolean).map((x) => REASON_LABELS[x] || x).join('、') || '未填写'}
+                        </span>
+                      </div>
+                      <div style={{
+                        fontSize: 13, lineHeight: 1.75, color: '#c8d6e8', whiteSpace: 'pre-wrap',
+                        maxHeight: 120, overflowY: 'auto', padding: '8px 10px',
+                        borderRadius: 8, background: 'rgba(255,255,255,0.03)', marginBottom: 10,
+                      }}>
+                        {r.content || '（内容为空或无法解密）'}
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        {r.status === 'visible' && (
+                          <button
+                            disabled={actionId === r.emotion_id}
+                            onClick={() => { void updateReportStatus(r.emotion_id, 'hidden'); }}
+                            style={{ padding: '5px 12px', borderRadius: 8, cursor: 'pointer', fontSize: 12, border: '1px solid rgba(255,176,127,0.4)', background: 'rgba(255,176,127,0.12)', color: '#ffb07f' }}
+                          >折叠隐藏</button>
+                        )}
+                        {r.status === 'hidden' && (
+                          <button
+                            disabled={actionId === r.emotion_id}
+                            onClick={() => { void updateReportStatus(r.emotion_id, 'visible'); }}
+                            style={{ padding: '5px 12px', borderRadius: 8, cursor: 'pointer', fontSize: 12, border: '1px solid rgba(127,208,168,0.4)', background: 'rgba(127,208,168,0.12)', color: '#7fd0a8' }}
+                          >恢复可见</button>
+                        )}
+                        {r.status !== 'archived' && (
+                          <button
+                            disabled={actionId === r.emotion_id}
+                            onClick={() => { void updateReportStatus(r.emotion_id, 'archived'); }}
+                            style={{ padding: '5px 12px', borderRadius: 8, cursor: 'pointer', fontSize: 12, border: '1px solid rgba(140,160,190,0.3)', background: 'transparent', color: '#8ea4c4' }}
+                          >归档</button>
+                        )}
+                        {r.status === 'archived' && (
+                          <button
+                            disabled={actionId === r.emotion_id}
+                            onClick={() => { void updateReportStatus(r.emotion_id, 'visible'); }}
+                            style={{ padding: '5px 12px', borderRadius: 8, cursor: 'pointer', fontSize: 12, border: '1px solid rgba(127,208,168,0.4)', background: 'rgba(127,208,168,0.12)', color: '#7fd0a8' }}
+                          >恢复可见</button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               ))}
             </div>
@@ -200,7 +375,7 @@ const AdminApp = () => {
             )}
 
             <div style={{ fontSize: 11, color: '#4a5870', maxWidth: 720, lineHeight: 1.8, marginTop: 18 }}>
-              数据口径：{data.note}。隐私红线：本看板只展示聚合指标，任何情况下不展示信件内容与个人作答数据。
+              数据口径：{data.note}。隐私红线：统计看板只展示聚合指标；被举报内容仅在复核队列中展示，操作会记录日志。
             </div>
           </>
         )}

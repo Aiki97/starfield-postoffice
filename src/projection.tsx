@@ -156,7 +156,7 @@ function Projection() {
       {/* 加载态 */}
       {loading && (
         <div className={s.loading}>
-          <div className={s.loadingIcon}>🌌</div>
+          <div className={s.loadingIcon}>✦</div>
           <div>正在准备星穹...</div>
         </div>
       )}

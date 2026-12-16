@@ -1,13 +1,14 @@
 /**
  * 星穹邮局 · 星座连线渲染组件
  *
- * 88 个真实星座的连线（天球投影，与 HYG 恒星同一坐标空间）：
+ * 88 个真实星座的连线全部投影到与恒星相同的天球层（半径 SKY_RADIUS）：
  * - 全量显示：半透明青色细线
- * - 聚焦显示：点击某星座时（由外部传入 highlightedId）高亮为金色
+ * - 聚焦显示：点击某星座时（由外部传入 highlightedId）高亮为金色，其余连线压暗
  * 数据：src/data/constellations.ts（自动生成，来源 d3-celestial MIT）
  */
 import { useMemo, useRef, useCallback, useEffect } from 'react';
-import { useFrame } from '@react-three/fiber';
+import { useThree } from '@react-three/fiber';
+import type { ThreeEvent } from '@react-three/fiber';
 import {
   BufferGeometry,
   Float32BufferAttribute,
@@ -15,6 +16,7 @@ import {
   LineSegments,
 } from 'three';
 import { CONSTELLATIONS } from '../data/constellations';
+import { constellationPointToSky, SKY_RADIUS } from '../utils/skyProjection';
 
 interface ConstellationLinesProps {
   /** 高亮的星座缩写（如 'Ori'），null 表示不高亮 */
@@ -25,6 +27,9 @@ interface ConstellationLinesProps {
   onSelect?: (id: string) => void;
 }
 
+/** 点击容差（世界单位）；天球半径 300 时约 0.6° */
+const CLICK_THRESHOLD = 3;
+
 export const ConstellationLines = ({
   highlightedId = null,
   visible = true,
@@ -32,21 +37,24 @@ export const ConstellationLines = ({
 }: ConstellationLinesProps) => {
   const groupRef = useRef<LineSegments | null>(null);
   const matRef = useRef<LineBasicMaterial | null>(null);
+  const { raycaster } = useThree();
 
-  // 全量连线（一次构建）
-  const { geometry, material, hitmap } = useMemo(() => {
+  // 全量连线（一次构建）：顶点直接投到天球，与恒星同一层
+  const { geometry, material, hitmap, vertexOwner } = useMemo(() => {
     const points: number[] = [];
     const colors: number[] = [];
     const hitmap: { id: string; from: number; to: number }[] = [];
+    const vertexOwner: string[] = [];
 
     for (const cons of CONSTELLATIONS) {
       const from = points.length / 3;
       for (const seg of cons.lines) {
         for (let i = 0; i < seg.length - 1; i++) {
-          const a = seg[i];
-          const b = seg[i + 1];
+          const a = constellationPointToSky(seg[i]);
+          const b = constellationPointToSky(seg[i + 1]);
           points.push(a[0], a[1], a[2], b[0], b[1], b[2]);
-          colors.push(0.45, 0.65, 0.95, 0.45, 0.65, 0.95);
+          colors.push(0.42, 0.6, 0.88, 0.42, 0.6, 0.88);
+          vertexOwner.push(cons.id, cons.id);
         }
       }
       hitmap.push({ id: cons.id, from, to: points.length / 3 });
@@ -59,63 +67,93 @@ export const ConstellationLines = ({
     const mat = new LineBasicMaterial({
       vertexColors: true,
       transparent: true,
-      opacity: 0.35,
+      opacity: 0.3,
       depthWrite: false,
     });
 
-    return { geometry: geo, material: mat, hitmap };
+    return { geometry: geo, material: mat, hitmap, vertexOwner };
   }, []);
 
-  // 高亮效果：把目标星座线段染成金色并提高透明度
+  // 天球上连线很细：放大射线检测容差，否则几乎点不中
   useEffect(() => {
-    if (!geometry || !hitmap) return;
+    if (!visible) return;
+    const lineParams = raycaster.params.Line;
+    const prev = lineParams.threshold;
+    lineParams.threshold = CLICK_THRESHOLD;
+    return () => {
+      lineParams.threshold = prev;
+    };
+  }, [visible, raycaster]);
+
+  // 高亮效果：目标星座染成金色，其余连线压暗；没有聚焦时恢复统一青色
+  useEffect(() => {
+    if (!geometry) return;
     const colors = geometry.getAttribute('color') as Float32BufferAttribute;
     const arr = colors.array as Float32Array;
 
     for (let i = 0; i < arr.length; i += 3) {
-      arr[i] = 0.45; arr[i + 1] = 0.65; arr[i + 2] = 0.95;
+      if (highlightedId) {
+        arr[i] = 0.24; arr[i + 1] = 0.34; arr[i + 2] = 0.52;
+      } else {
+        arr[i] = 0.42; arr[i + 1] = 0.6; arr[i + 2] = 0.88;
+      }
     }
 
-    if (highlightedId) {
-      const hit = hitmap.find((h) => h.id === highlightedId);
-      if (hit) {
-        for (let i = hit.from * 3; i < hit.to * 3; i += 3) {
-          arr[i] = 1.0; arr[i + 1] = 0.85; arr[i + 2] = 0.4;
-        }
+    const hit = highlightedId ? hitmap.find((h) => h.id === highlightedId) : null;
+    if (hit) {
+      for (let i = hit.from * 3; i < hit.to * 3; i += 3) {
+        arr[i] = 1.0; arr[i + 1] = 0.85; arr[i + 2] = 0.4;
       }
     }
     colors.needsUpdate = true;
 
+    // 只画当前探索到的星座：其余 87 个星座不铺在天空里
+    const vertexCount = geometry.getAttribute('position').count;
+    if (hit) geometry.setDrawRange(hit.from, hit.to - hit.from);
+    else geometry.setDrawRange(0, vertexCount);
+
     if (matRef.current) {
-      matRef.current.opacity = highlightedId ? 0.85 : 0.35;
+      matRef.current.opacity = highlightedId ? 0.72 : 0.3;
     }
   }, [highlightedId, geometry, hitmap]);
 
   const handleClick = useCallback(
-    (event: { point?: { x: number; y: number; z: number } }) => {
-      if (!onSelect || !event.point || !geometry) return;
-      const p = event.point;
-      const pos = geometry.getAttribute('position').array as Float32Array;
-      let bestId: string | null = null;
-      let bestDist = Infinity;
-      for (const hit of hitmap) {
-        if (hit.to - hit.from < 2) continue;
-        const i = hit.from * 3;
-        const mx = (pos[i] + pos[i + 3]) / 2;
-        const my = (pos[i + 1] + pos[i + 4]) / 2;
-        const mz = (pos[i + 2] + pos[i + 5]) / 2;
-        const d = (mx - p.x) ** 2 + (my - p.y) ** 2 + (mz - p.z) ** 2;
-        if (d < bestDist) {
-          bestDist = d;
-          bestId = hit.id;
+    (event: ThreeEvent<MouseEvent>) => {
+      if (!onSelect || !geometry || event.delta > 6) return;
+
+      // 优先用 LineSegments 命中的顶点下标，直接映射到星座
+      const idx = event.index;
+      let bestId: string | null =
+        typeof idx === 'number' && idx >= 0 ? vertexOwner[idx] ?? null : null;
+
+      // 兜底：按点击点找最近的线段端点（避免不同 three 版本 index 语义差异）
+      if (!bestId && event.point) {
+        // 时刻天球会把整层星空旋转；先用物体逆矩阵把点击点变回局部坐标
+        const p = event.object.worldToLocal(event.point.clone());
+        const pos = geometry.getAttribute('position').array as Float32Array;
+        let bestDist = CLICK_THRESHOLD * CLICK_THRESHOLD;
+        for (const hit of hitmap) {
+          for (let v = hit.from; v < hit.to; v++) {
+            const i = v * 3;
+            const dx = pos[i] - p.x;
+            const dy = pos[i + 1] - p.y;
+            const dz = pos[i + 2] - p.z;
+            const d = dx * dx + dy * dy + dz * dz;
+            if (d < bestDist) {
+              bestDist = d;
+              bestId = hit.id;
+            }
+          }
         }
       }
-      if (bestId && bestDist < 90000) onSelect(bestId);
-    },
-    [geometry, hitmap, onSelect],
-  );
 
-  useFrame(() => { /* 静态连线，无需更新 */ });
+      if (bestId) {
+        event.stopPropagation();
+        onSelect(bestId);
+      }
+    },
+    [geometry, hitmap, vertexOwner, onSelect],
+  );
 
   if (!visible) return null;
 
@@ -128,6 +166,12 @@ export const ConstellationLines = ({
       geometry={geometry}
       material={material}
       onClick={handleClick}
+      renderOrder={2}
+      // 天球半径只用于观感，不参与近距离遮挡
+      frustumCulled={false}
     />
   );
 };
+
+/** 天球半径导出，方便其他组件对齐同一层 */
+export { SKY_RADIUS };

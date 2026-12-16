@@ -16,6 +16,7 @@ import { useStarStore } from '../store/starStore';
 
 const LONG_PRESS_MS = 800;
 const QUICK_TAP_MS = 300;
+const TAP_MOVE_TOLERANCE_PX = 6;
 
 export const TouchGestures = () => {
   const setHandZoomLevel = useStarStore((s) => s.setHandZoomLevel);
@@ -30,6 +31,7 @@ export const TouchGestures = () => {
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const touchMovedRef = useRef(false);
   const gestureSetRef = useRef(false); // prevent multiple gesture sets in one interaction
+  const activeRef = useRef(false);
 
   /** 双指距离 */
   const getPinchDistance = (touches: TouchList): number => {
@@ -47,7 +49,17 @@ export const TouchGestures = () => {
   };
 
   const handleTouchStart = (e: TouchEvent) => {
+    // 摄像头手势开启时，触摸交给相机自己的 Pointer Events 处理，避免双通道重复输入。
+    if (useStarStore.getState().isCameraOpen) return;
+    if (
+      !(e.target instanceof HTMLCanvasElement) ||
+      e.target.classList.contains('hand-zoom-canvas')
+    ) {
+      return;
+    }
+
     const touches = e.touches;
+    activeRef.current = true;
     touchMovedRef.current = false;
     gestureSetRef.current = false;
 
@@ -85,24 +97,35 @@ export const TouchGestures = () => {
   };
 
   const handleTouchMove = (e: TouchEvent) => {
+    if (!activeRef.current) return;
     const touches = e.touches;
-    touchMovedRef.current = true;
-
-    // 阻止页面滚动只对 3D 画布生效：侧栏信件列表 / PHQ9 弹窗等内容区域必须保留滚动
-    if (e.target instanceof HTMLCanvasElement && e.cancelable) e.preventDefault();
 
     if (touches.length === 1 && initialPinchDistRef.current === 0) {
       // 单指移动 → 旋转视角
       if (!touchStartRef.current) return;
       const dx = touches[0].clientX - touchStartRef.current.x;
       const dy = touches[0].clientY - touchStartRef.current.y;
-      setHandPosition(0.5 + dx / window.innerWidth, 0.5 + dy / window.innerHeight);
-
-      // 移动后取消长按
-      if (longPressTimerRef.current) {
+      if (
+        Math.hypot(dx, dy) > TAP_MOVE_TOLERANCE_PX &&
+        !touchMovedRef.current
+      ) {
+        touchMovedRef.current = true;
         clearLongPress();
       }
+      if (
+        touchMovedRef.current &&
+        e.target instanceof HTMLCanvasElement &&
+        e.cancelable
+      ) {
+        e.preventDefault();
+      }
+      setHandPosition(0.5 + dx / window.innerWidth, 0.5 + dy / window.innerHeight);
     } else if (touches.length === 2) {
+      touchMovedRef.current = true;
+      clearLongPress();
+      if (e.target instanceof HTMLCanvasElement && e.cancelable) {
+        e.preventDefault();
+      }
       // 双指捏合 → 缩放
       if (initialPinchDistRef.current > 0) {
         const currentDist = getPinchDistance(touches);
@@ -114,10 +137,14 @@ export const TouchGestures = () => {
   };
 
   const handleTouchEnd = (e: TouchEvent) => {
+    if (!activeRef.current) return;
     const remainingTouches = e.touches.length;
 
     if (remainingTouches === 0) {
+      activeRef.current = false;
       const starFocusMode = useStarStore.getState().starFocusMode;
+      // 松手立即把转向速度归零，避免抬手后仍旋转半拍。
+      setHandPosition(0.5, 0.5);
 
       // 聚焦模式下：快速点击 → 模拟 pinch 抓取星星
       if (

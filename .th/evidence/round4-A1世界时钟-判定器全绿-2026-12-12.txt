@@ -1,0 +1,7 @@
+绿  服务能起来  GET /api/health -> 200
+绿  实时通道能连上  ws://127.0.0.1:3411/ws/live open
+绿  观测窗口内收到世界事件  窗口 12000ms 内 world=12，shootingstar=0，其它=0
+绿  事件字段完整  id=4 kind=dust
+绿  事件能落库并读到  GET /api/world/events -> 200，15 条，含 id=4：true
+
+结论：通过（绿 5 / 红 0）
