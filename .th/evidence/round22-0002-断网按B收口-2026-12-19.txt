@@ -1,0 +1,40 @@
+# 星穹邮局 unknown 0002 关闭：断网降级按 B 收口
+
+- 日期：2026-12-19
+- 项目：E:\01_大学项目\星穹邮局
+- 关联：.th/unknowns/0002-网络中断时仍会假装寄出.md；.th/contracts/0002-投递失败的可见性.md；.th/journal/0022-断网按B收口.md
+
+## 问题
+
+断网 / 超时（submitStar 抛错且无 status）之后，界面是否还说「已寄出」？
+0002 关闭条件：选定 A 或 B 并落地，且判定器能观测到：断网提交后，界面不出现「已寄出」。
+
+## 本次核对（2026-12-19 实跑）
+
+- `node scripts/verify-submit-ui.mjs` → 6 项，绿 6 / 红 0，exit 0（决策层真值表 11 条断言全绿 + 5 项组件接线）。
+- `node scripts/verify-delivery-mark.mjs` → 11 项，绿 11 / 红 0，exit 0（12 条真值表断言 + 11 项接线）。
+- `npx vitest run tests/submitOutcome.test.ts` → Test Files 1 passed (1)；Tests 11 passed (11)。
+- 决策层：`decideSubmitFailure` 对无 status 的异常返回 `{ action: 'degrade', notice: LOCAL_ONLY_NOTICE }`；`LOCAL_ONLY_NOTICE = '网络中断，这封信暂存在本机，尚未送达星空'`。
+- 组件：`LetterModal.tsx` catch 的 degrade 分支 `setLocalOnly(true)`、`degradedToLocal = true`；结果页 `{localOnly && <p ...>{LOCAL_ONLY_NOTICE}</p>}`（L522）；结果页无「已寄出」字样。
+- 源码 `src` grep `已寄出|寄出成功`：只命中注释（submitOutcome.ts 的说明、LetterModal.tsx:226 注释），没有面向用户的文案。
+- 持久状态：`delivery` 随信存储（sent/local），星图与 StarPanel 对 local 渲染「未送达 · 仅在本机」角标（round7 判定器 11 项绿）。
+
+## 判定
+
+**满足 → 0002 关闭。** 走的是候选 **B：只标注不补投**：
+- 连不上服务端时允许本地成信，但结果页显示未送达提示（契约 0002 §1 输出域第 3、4 条）
+- 断网降级的信在星图卡片与星星详情面板都标「未送达 · 仅在本机」（第 5 条；journal 0020 / round7）
+- 未做 A（离线队列 / 自动补投）；「断网重连后不自动补投」仍是契约 0002 §4 的第 3 条未知项。
+
+## 边界（不装没验过的）
+
+- 按本项目现行口径，不启动浏览器；判定到「决策层真值表 + 组件接线静态检查」，没有真实渲染像素（契约 0002 已知缺口 1）。
+- 旧数据没有 delivery 字段按 sent 读，当年断网降级的信不可追溯（契约 0002 已知缺口 2；基座 0010 的明示代价）。
+- 本次没有用「重试就好」来关单；关闭依据是 B 落地 + 能观测「未送达」的判定器。
+
+## 引用
+
+- `.th/contracts/0002-投递失败的可见性.md`
+- `.th/evidence/round3-submit-ui-2026-12-12.txt`
+- `.th/evidence/round7-未送达标记-2026-12-16.txt`
+- `.th/journal/0003-把判定从渲染里拆出来.md`、`.th/journal/0020-未送达标记随信持久化.md`
